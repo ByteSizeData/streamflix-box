@@ -133,7 +133,7 @@ function Find-Adb {
     if ($onPath) { return $onPath.Source }
     Say '   Getting Android platform-tools (adb) from Google, once...'
     $zip = Join-Path $Work 'platform-tools.zip'
-    Invoke-WebRequest -UseBasicParsing -Uri $PlatformTools -OutFile $zip
+    Save-Url $PlatformTools $zip
     Expand-Archive -Path $zip -DestinationPath $Work -Force
     Remove-Item $zip -Force
     $p = Join-Path $Work 'platform-tools\adb.exe'
@@ -315,36 +315,106 @@ function Restore-StockHome {
     }
 }
 
-# When the clean home screen does not start, the Home button may lead nowhere. Google's home screen is turned back
-# on only when this kit turned it off (its record says so), or when the box has no other home screen that works.
-# An owner's own choice (Google's turned off for Projectivy or a vendor launcher) is never undone. No clear
-# answer means nothing changes.
+# Packages that answer the Home button but are not a home screen anyone uses
+$NotRealHomes = @('com.android.settings', 'com.android.tv.settings', 'com.google.android.tungsten.setupwraith',
+    'com.google.android.setupwizard', 'com.android.provision')
+
+# Whether the record lists $Pkg: 'yes', 'no' or 'unknown'. A reply cut short still proves 'yes' when a complete
+# line (any line but the last) names it.
+function Test-RecordLists([string]$Pkg) {
+    $text = Sh "cat $Record 2>/dev/null; echo rec-end"
+    $lines = @($text -split "`r?`n" | ForEach-Object { $_.Trim() })
+    if ($text -match 'rec-end\s*$') { if ($lines -ccontains $Pkg) { return 'yes' } else { return 'no' } }
+    if ($lines.Count -gt 1 -and ($lines[0..($lines.Count - 2)] -ccontains $Pkg)) { return 'yes' }
+    return 'unknown'
+}
+
+# Set when Home may not work and the box could not say for sure: debugging then stays on, so the same line can be
+# run again to fix it (switching it off would leave a box nobody can reach from the PC)
+$script:HomeUnsure = $false
+
+function Confirm-StockHome([string]$Why) {
+    $now = Home-Now
+    if ($now -like "$StockLauncher/*") {
+        Note "So that the Home button still works, the box's own home screen was turned back on ($now)$Why."
+    } else {
+        $script:HomeUnsure = $true
+        Note "The box's own home screen was turned back on, but the box did not confirm that Home opens it ($now)."
+    }
+}
+
+# When the clean home screen does not start, the Home button may lead nowhere. The home screens the box has decide
+# first: a working one of the owner's (Projectivy, a vendor launcher) is never taken over, whatever the record says.
+# Only when the box cannot say does the record count: Google's comes back on if this kit turned it off. Each is
+# asked twice, 3 s apart (a connection that was just reset stays offline for a moment).
 function Invoke-HomeRescue {
     $h = Home-Now
     $homeBroken = (-not $h) -or ($h -like "$LauncherPkg/*") -or (Test-Chooser $h) -or ($h -like '*/*FallbackHome')
     if (-not $homeBroken) { Note "Home was left as it was ($h)."; return }
     $nowOff = Get-PackageSet '-d'
     if (-not $pkgs.Contains($StockLauncher) -or ($null -ne $nowOff -and -not $nowOff.Contains($StockLauncher))) {
+        if (-not $h) { $script:HomeUnsure = $true }
         Note "The Home button may not work until the clean home screen starts ($h). Run the line again, or restart the box."
         return
     }
-    $rec = Read-Record
-    if ($null -ne $rec -and $rec -ccontains $StockLauncher) {
-        Restore-StockHome
-        Note "So that the Home button still works, the box's own home screen was turned back on ($(Home-Now))."
-        return
-    }
     $homes = Get-HomePackages
-    if ($null -eq $homes) {
-        Note 'The clean home screen did not start and the box gave no clear answer about its home screens, so nothing was changed. Run the line again, or restart the box.'
+    if ($null -eq $homes) { Start-Sleep -Seconds 3; $homes = Get-HomePackages }
+    if ($null -ne $homes) {
+        $others = @($homes | Where-Object { $_ -cne $LauncherPkg -and $_ -cnotin $NotRealHomes })
+        if ($others) {
+            Note "The clean home screen did not start. If the Home button asks which home screen to use, pick $($others -join ' or '), then ""Always""."
+        } else {
+            Restore-StockHome
+            Confirm-StockHome '; the box had no other'
+        }
         return
     }
-    $others = @($homes | Where-Object { $_ -cnotin @($LauncherPkg, 'com.android.settings', 'com.android.tv.settings') })
-    if ($others) {
-        Note "The clean home screen did not start. If the Home button asks which home screen to use, pick $($others -join ' or '), then ""Always""."
-    } else {
+    $listed = Test-RecordLists $StockLauncher
+    if ($listed -eq 'unknown') { Start-Sleep -Seconds 3; $listed = Test-RecordLists $StockLauncher }
+    if ($listed -eq 'yes') {
         Restore-StockHome
-        Note "So that the Home button still works, the box's own home screen was turned back on ($(Home-Now)); the box had no other."
+        Confirm-StockHome ''
+        return
+    }
+    $script:HomeUnsure = $true
+    Note 'The clean home screen did not start and the box gave no clear answer about its home screens, so nothing was changed.'
+}
+
+# Downloads $Url to $OutFile. A transfer that stalls (no data for 30 s) or runs past 30 minutes is given up and
+# tried once more; a half-downloaded file never ends up under the real name.
+function Save-Url([string]$Url, [string]$OutFile) {
+    $part = "$OutFile.part"
+    for ($try = 1; $try -le 2; $try++) {
+        $res = $null; $in = $null; $out = $null
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($Url)
+            $req.UserAgent = 'StreamFlix-box-update'
+            $req.Timeout = 30000
+            $req.ReadWriteTimeout = 30000
+            $res = $req.GetResponse()
+            $in = $res.GetResponseStream()
+            $out = [System.IO.File]::Create($part)
+            $buf = New-Object byte[] 65536
+            $deadline = (Get-Date).AddMinutes(30)
+            while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                $out.Write($buf, 0, $n)
+                if ((Get-Date) -gt $deadline) { throw 'The download took over 30 minutes.' }
+            }
+            $out.Close(); $out = $null
+            $got = (Get-Item $part).Length
+            if ($res.ContentLength -ge 0 -and $got -ne $res.ContentLength) { throw "The download was cut short ($got of $($res.ContentLength) bytes)." }
+            Move-Item -Force $part $OutFile
+            return
+        } catch {
+            if ($try -ge 2) { throw }
+            Say "   The download stopped ($($_.Exception.Message)); trying once more..." 'DarkGray'
+            Start-Sleep -Seconds 3
+        } finally {
+            if ($out) { $out.Close() }
+            if ($in) { $in.Close() }
+            if ($res) { $res.Close() }
+            Remove-Item $part -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -355,6 +425,8 @@ function Get-LatestTag([string]$Repo) {
         $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
         $req.AllowAutoRedirect = $false
         $req.UserAgent = 'StreamFlix-box-update'
+        $req.Timeout = 20000
+        $req.ReadWriteTimeout = 20000
         $res = $req.GetResponse()
         $loc = $res.Headers['Location']
         $res.Close()
@@ -374,7 +446,7 @@ function Find-SmartTube {
     if ($abi -eq 'arm64-v8a') { $want += 'armeabi-v7a' }
     $names = @(); $tag = ''
     try {
-        $rels = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/yuliskov/SmartTube/releases?per_page=30' -Headers @{ 'User-Agent' = 'StreamFlix-box-update' }
+        $rels = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Uri 'https://api.github.com/repos/yuliskov/SmartTube/releases?per_page=30' -Headers @{ 'User-Agent' = 'StreamFlix-box-update' }
         foreach ($r in $rels) {
             $n = @($r.assets | ForEach-Object { $_.name } | Where-Object { $_ -match '^SmartTube_stable_[0-9][0-9.]*_[\w-]+\.apk$' })
             if ($n) { $names = $n; $tag = $r.tag_name; break }
@@ -384,7 +456,7 @@ function Find-SmartTube {
         try {
             $tag = Get-LatestTag 'yuliskov/SmartTube'
             if ($tag) {
-                $html = (Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/yuliskov/SmartTube/releases/expanded_assets/$tag" -UserAgent 'StreamFlix-box-update').Content
+                $html = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "https://github.com/yuliskov/SmartTube/releases/expanded_assets/$tag" -UserAgent 'StreamFlix-box-update').Content
                 $names = @([regex]::Matches($html, 'SmartTube_stable_[0-9][0-9.]*_[\w-]+\.apk') | ForEach-Object { $_.Value } | Sort-Object -Unique)
             }
         } catch {}
@@ -499,16 +571,20 @@ if (-not $Undo -and -not $SkipStreamFlix) {
     } else {
         Say "   Downloading StreamFlix $latest..."
         $apk = Join-Path $Work 'streamflix-tv.apk'
-        Invoke-WebRequest -UseBasicParsing -Uri $StreamFlixApk -OutFile $apk
-        Say '   Installing (StreamFlix closes for a moment; saved shows and settings stay)...'
-        switch (Install-Apk $apk 'StreamFlix') {
-            'ok'        { $now = Version-Of $StreamFlixPkg; if ($have) { Done "StreamFlix updated $have -> $now" } else { Done "StreamFlix installed ($now)" } }
-            'other-key' { Note 'A StreamFlix from a different build is on this box, so it could not be updated. It was left alone: replacing it means uninstalling it, which loses its data.' }
-            'too-old'   { Note "This box's Android is too old for StreamFlix. Skipped." }
-            'newer'     { Done "StreamFlix on the box ($have) is already newer than the release" }
-            default     { Note 'StreamFlix could not be installed (see the line above). Nothing was removed.' }
+        try { Save-Url $StreamFlixApk $apk } catch { Remove-Item $apk -Force -ErrorAction SilentlyContinue; Say "   $($_.Exception.Message)" 'DarkGray' }
+        if (-not (Test-Path $apk)) {
+            Note 'StreamFlix could not be downloaded, so it was skipped this time. Run the line again later.'
+        } else {
+            Say '   Installing (StreamFlix closes for a moment; saved shows and settings stay)...'
+            switch (Install-Apk $apk 'StreamFlix') {
+                'ok'        { $now = Version-Of $StreamFlixPkg; if ($have) { Done "StreamFlix updated $have -> $now" } else { Done "StreamFlix installed ($now)" } }
+                'other-key' { Note 'A StreamFlix from a different build is on this box, so it could not be updated. It was left alone: replacing it means uninstalling it, which loses its data.' }
+                'too-old'   { Note "This box's Android is too old for StreamFlix. Skipped." }
+                'newer'     { Done "StreamFlix on the box ($have) is already newer than the release" }
+                default     { Note 'StreamFlix could not be installed (see the line above). Nothing was removed.' }
+            }
+            Remove-Item $apk -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item $apk -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -569,7 +645,7 @@ if (-not $Undo -and -not $SkipSmartTube -and $kind -ne 'phone') {
         } else {
             Say "   Downloading SmartTube $($st.Version)..."
             $apk = Join-Path $Work 'smarttube.apk'
-            try { Invoke-WebRequest -UseBasicParsing -Uri $st.Url -OutFile $apk } catch { Remove-Item $apk -Force -ErrorAction SilentlyContinue }
+            try { Save-Url $st.Url $apk } catch { Remove-Item $apk -Force -ErrorAction SilentlyContinue }
             if (-not (Test-Path $apk)) {
                 Note 'SmartTube could not be downloaded, so it was skipped this time.'
             } else {
@@ -594,7 +670,7 @@ if (-not $Undo -and -not $SkipLauncher -and $kind -ne 'phone') {
         $LauncherApk = Join-Path $Work 'launcher.apk'
         try {
             Say '   Downloading the clean home screen...'
-            Invoke-WebRequest -UseBasicParsing -Uri $LauncherUrl -OutFile $LauncherApk
+            Save-Url $LauncherUrl $LauncherApk
         } catch {
             Remove-Item $LauncherApk -Force -ErrorAction SilentlyContinue
             Say "   $($_.Exception.Message)" 'DarkGray'
@@ -669,7 +745,7 @@ if (-not $Undo -and -not $NoDebloat -and $kind -ne 'phone') {
     $list = $DebloatList
     if (-not $list) {
         $list = Join-Path $Work "debloat-$kind.txt"
-        try { Invoke-WebRequest -UseBasicParsing -Uri "$KitRelease/debloat-$kind.txt" -OutFile $list }
+        try { Save-Url "$KitRelease/debloat-$kind.txt" $list }
         catch { Remove-Item $list -Force -ErrorAction SilentlyContinue; Say "   $($_.Exception.Message)" 'DarkGray' }
     }
     if (-not (Test-Path $list)) {
@@ -758,6 +834,7 @@ if ($launcherReady) {
                     [void](Sh "cmd package set-home-activity --user 0 $homeBefore")
                 }
                 if (-not $homeNow) {
+                    $script:HomeUnsure = $true
                     Note 'The box stopped answering while Home was being switched. Run the line again when it is back; -Undo puts the old home screen back.'
                 } else {
                     Note "This box keeps its own home screen for the Home button ($(Home-Now)). The clean one is installed and opens from the Apps row."
@@ -775,6 +852,9 @@ $port = [int](($script:Target -split ':')[-1])
 if ($KeepDebugging) {
     [void](Adb @('disconnect', $script:Target) 15)
     Note 'Debugging was left on (-KeepDebugging). Switch it off on the box when you are done.'
+} elseif ($script:HomeUnsure) {
+    [void](Adb @('disconnect', $script:Target) 15)
+    Note 'Debugging was left on so this can be run again to fix the Home button. Run the same line again; a run that ends cleanly switches it off.'
 } elseif (((Adb @('-s', $script:Target, 'get-state') 15).Text.Trim()) -ne 'device') {
     # A box that dropped off the Wi-Fi or went to standby during the run can't be switched off from here
     [void](Adb @('disconnect', $script:Target) 15)
