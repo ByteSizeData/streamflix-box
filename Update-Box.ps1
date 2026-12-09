@@ -333,48 +333,53 @@ function Test-RecordLists([string]$Pkg) {
 # run again to fix it (switching it off would leave a box nobody can reach from the PC)
 $script:HomeUnsure = $false
 
-function Confirm-StockHome([string]$Why) {
+function Confirm-StockHome([string]$What) {
     $now = Home-Now
     if ($now -like "$StockLauncher/*") {
-        Note "So that the Home button still works, the box's own home screen was turned back on ($now)$Why."
+        Note "So that the Home button still works, $What ($now)."
     } else {
         $script:HomeUnsure = $true
-        Note "The box's own home screen was turned back on, but the box did not confirm that Home opens it ($now)."
+        Note "The box's own home screen was set up again, but the box did not confirm that Home opens it ($now)."
     }
 }
 
 # When the clean home screen does not start, the Home button may lead nowhere. The home screens the box has decide
 # first: a working one of the owner's (Projectivy, a vendor launcher) is never taken over, whatever the record says.
 # Only when the box cannot say does the record count: Google's comes back on if this kit turned it off. Each is
-# asked twice, 3 s apart (a connection that was just reset stays offline for a moment).
+# asked twice, 3 s apart (a connection that was just reset stays offline for a moment). Whenever Home may still
+# not work and the box could not say for sure, debugging stays on so the same line can fix it.
 function Invoke-HomeRescue {
     $h = Home-Now
     $homeBroken = (-not $h) -or ($h -like "$LauncherPkg/*") -or (Test-Chooser $h) -or ($h -like '*/*FallbackHome')
     if (-not $homeBroken) { Note "Home was left as it was ($h)."; return }
-    $nowOff = Get-PackageSet '-d'
-    if (-not $pkgs.Contains($StockLauncher) -or ($null -ne $nowOff -and -not $nowOff.Contains($StockLauncher))) {
-        if (-not $h) { $script:HomeUnsure = $true }
-        Note "The Home button may not work until the clean home screen starts ($h). Run the line again, or restart the box."
-        return
-    }
     $homes = Get-HomePackages
     if ($null -eq $homes) { Start-Sleep -Seconds 3; $homes = Get-HomePackages }
     if ($null -ne $homes) {
         $others = @($homes | Where-Object { $_ -cne $LauncherPkg -and $_ -cnotin $NotRealHomes })
-        if ($others) {
+        if ($others.Count -eq 1 -and $others[0] -ceq $StockLauncher) {
+            # Google's is on and the only other one: point Home at it
+            $comp = Get-HomeComponent $StockLauncher
+            if ($comp) { [void](Sh "cmd package set-home-activity --user 0 $comp") }
+            Confirm-StockHome 'Home now opens the box''s own home screen'
+        } elseif ($others) {
             Note "The clean home screen did not start. If the Home button asks which home screen to use, pick $($others -join ' or '), then ""Always""."
-        } else {
+        } elseif ($pkgs.Contains($StockLauncher)) {
             Restore-StockHome
-            Confirm-StockHome '; the box had no other'
+            Confirm-StockHome 'the box''s own home screen was turned back on; the box had no other'
+        } else {
+            $script:HomeUnsure = $true
+            Note 'The clean home screen did not start and this box has no other home screen. Run the line again, or restart the box.'
         }
         return
     }
-    $listed = Test-RecordLists $StockLauncher
-    if ($listed -eq 'unknown') { Start-Sleep -Seconds 3; $listed = Test-RecordLists $StockLauncher }
-    if ($listed -eq 'yes') {
-        Restore-StockHome
-        Confirm-StockHome ''
-        return
+    if ($pkgs.Contains($StockLauncher)) {
+        $listed = Test-RecordLists $StockLauncher
+        if ($listed -eq 'unknown') { Start-Sleep -Seconds 3; $listed = Test-RecordLists $StockLauncher }
+        if ($listed -eq 'yes') {
+            Restore-StockHome
+            Confirm-StockHome 'the box''s own home screen was turned back on'
+            return
+        }
     }
     $script:HomeUnsure = $true
     Note 'The clean home screen did not start and the box gave no clear answer about its home screens, so nothing was changed.'
