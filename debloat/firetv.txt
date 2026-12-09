@@ -1,0 +1,28 @@
+# StreamFlix box kit: Amazon Fire TV (sticks, Cube and Fire TV Edition TVs; Fire OS 6, 7 and 8).
+# A family-safe, conservative cut of CleanYourTV's tested Fire TV lists (examples/amazon-fire-tv-*):
+# telemetry, ad tracking, sponsored rows and shopping only.
+#
+# Every package here is DISABLED, never uninstalled. The kit writes what it turned off into a file on the
+# box itself (/data/local/tmp/streamflix-box-disabled.txt), and its undo turns exactly those back on.
+# Fire OS refuses to turn off some of its own packages; the kit then says so and goes on.
+#
+# Kept on, on purpose: Amazon's home screen (Fire OS protects it; the clean home screen is added to Your Apps
+# & Channels instead), firmware updates, the app store, Alexa and voice search, screen mirroring and casting,
+# Prime Video, the screensaver, and everything to do with the remote and Bluetooth.
+
+# Telemetry and usage reporting
+com.amazon.device.telemetry.emitter    # Fire OS 8 telemetry
+com.amazon.wirelessmetrics.service     # Wi-Fi metrics
+com.amazon.dp.logger                   # usage logger
+com.amazon.ceviche                     # data collection pipelines
+com.amazon.tv.acr                      # Automatic Content Recognition
+com.amazon.ftvspatial                  # presence and indoor-location sensing
+com.amazon.wifilocker                  # saves Wi-Fi passwords to Amazon
+
+# Ads, sponsored rows and shopping
+com.amazon.kso.blackbird               # home-screen ad sync and bidding
+com.amazon.sneakpeek                   # sponsored "Sneak Peek" previews
+com.amazon.hybridadidservice           # advertising ID service
+com.amazon.tv.easyupgrade              # "upgrade your Fire TV" promos
+com.amazon.shoptv.client               # Amazon Shopping on TV
+com.amazon.shoptv.firetv.client        # Amazon Shopping on TV
