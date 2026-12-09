@@ -8,7 +8,8 @@
 #
 # Kept on, on purpose: Amazon's home screen (Fire OS protects it; the clean home screen is added to Your Apps
 # & Channels instead), firmware updates, the app store, Alexa and voice search, screen mirroring and casting,
-# Prime Video, the screensaver, and everything to do with the remote and Bluetooth.
+# Prime Video, the screensaver, and everything to do with the remote and Bluetooth. com.amazon.tv.easyupgrade (the
+# "upgrade your Fire TV" promos) stays on too: the kit keeps anything named like an updater or upgrader.
 
 # Telemetry and usage reporting
 com.amazon.device.telemetry.emitter    # Fire OS 8 telemetry
@@ -23,6 +24,5 @@ com.amazon.wifilocker                  # saves Wi-Fi passwords to Amazon
 com.amazon.kso.blackbird               # home-screen ad sync and bidding
 com.amazon.sneakpeek                   # sponsored "Sneak Peek" previews
 com.amazon.hybridadidservice           # advertising ID service
-com.amazon.tv.easyupgrade              # "upgrade your Fire TV" promos
 com.amazon.shoptv.client               # Amazon Shopping on TV
 com.amazon.shoptv.firetv.client        # Amazon Shopping on TV
