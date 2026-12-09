@@ -251,11 +251,11 @@ function Disable-Package([string]$Pkg, [switch]$StockHome) {
     if (-not ($StockHome -and $Pkg -ceq $StockLauncher) -and (Get-RefusedReason $Pkg)) { return 'refused' }
     $out = Sh "echo $Pkg >> $Record && pm disable-user --user 0 $Pkg 2>&1; echo dis-rc:`$?"
     $off = Get-PackageSet '-d'
-    if ($null -eq $off) { return 'unknown' }
+    if ($null -eq $off) { $script:RecordBusy = $true; return 'unknown' }
     if ($off.Contains($Pkg)) { return 'ok' }
     # Off the record again only if the command clearly finished: a reply cut off while pm still runs must not
     # leave the package off and unrecorded
-    if ($out -notmatch 'dis-rc:\d+\s*$') { return 'unknown' }
+    if ($out -notmatch 'dis-rc:\d+\s*$') { $script:RecordBusy = $true; return 'unknown' }
     Remove-FromRecord $Pkg
     return ($out -replace '\s*dis-rc:\d+\s*$', '')
 }
@@ -281,7 +281,12 @@ function Get-HomeComponent([string]$Pkg) {
 
 # Takes one package off the record. The new record replaces the old one only when grep worked and it is exactly the
 # old one less that package's lines; anything else (a full disk, an odd grep) keeps the record as it was.
+# Once any disable in this run came back unclear, a cut-off command may still be running on the box and could
+# write to the record at the same moment, so for the rest of the run nothing is taken off it (keeping an app
+# that is on on the record is harmless: the undo turns on what is already on).
+$script:RecordBusy = $false
 function Remove-FromRecord([string]$Pkg) {
+    if ($script:RecordBusy) { return }
     $r = $Record
     [void](Sh ("[ -f $r ] || exit 0; n=`$(grep -c -x -F $Pkg $r); t=`$(wc -l < $r); grep -v -x -F $Pkg $r > $r.tmp; rc=`$?; " +
         "if [ `$rc -le 1 ] && [ `$(wc -l < $r.tmp) -eq `$((t - n)) ]; then mv $r.tmp $r; else rm -f $r.tmp; fi; [ -s $r ] || rm -f $r"))
@@ -416,17 +421,21 @@ for ($i = 0; $i -lt 2 -and $props -notmatch '(?m)^gp-end\s*$'; $i++) {
 function Get-Prop([string]$Key) { if ($props -match "(?m)^$Key=(.*?)\s*$") { return $Matches[1] } return '' }
 $maker = Get-Prop 'mk'; $model = Get-Prop 'md'; $release = Get-Prop 'rl'
 $sdk = 0; [void][int]::TryParse((Get-Prop 'sd'), [ref]$sdk)
-if ($props -notmatch '(?m)^gp-end\s*$' -or -not $maker -or -not $model -or $sdk -lt 1) { Stop-Update 'The box stopped answering. Check it is on and on the Wi-Fi, then run this again.' }
+if ($props -notmatch '(?m)^gp-end\s*$') { Stop-Update 'The box stopped answering. Check it is on and on the Wi-Fi, then run this again.' }
+# Some no-name boxes leave these blank: that is an answer, not a dropped reply
+if (-not $maker) { $maker = 'Unknown maker' }
+if (-not $model) { $model = 'box' }
 # What kind of device this is decides the debloat list and whether Home may be handed over. Both answers must
 # be complete (a dropped reply would make a TV box look like a phone), so each is asked twice at most.
 $features = ''; $pkgs = $null
+function Test-Features { return ($features -match 'pm-rc:0\s*$' -and $features -match '(?m)^feature:') }
 for ($i = 0; $i -lt 2; $i++) {
-    if ($features -notmatch 'pm-rc:0\s*$') { $features = Sh "pm list features; echo pm-rc:`$?" }
+    if (-not (Test-Features)) { $features = Sh "pm list features 2>&1; echo pm-rc:`$?" }
     if ($null -eq $pkgs) { $pkgs = Get-PackageSet }
-    if ($features -match 'pm-rc:0\s*$' -and $null -ne $pkgs) { break }
+    if ((Test-Features) -and $null -ne $pkgs) { break }
     Start-Sleep -Seconds 2
 }
-if ($features -notmatch 'pm-rc:0\s*$' -or $null -eq $pkgs) { Stop-Update 'The box stopped answering. Check it is on and on the Wi-Fi, then run this again.' }
+if (-not (Test-Features) -or $null -eq $pkgs) { Stop-Update 'Could not read what this device is (the box stopped answering?). Check it is on and on the Wi-Fi, then run this again.' }
 $isFire = ($model -match '^AFT') -or ($features -match 'feature:amazon\.hardware\.fire_tv')
 if ($isFire) { $kind = 'firetv' }
 elseif ($features -notmatch 'feature:android\.software\.leanback') { $kind = 'phone' }
