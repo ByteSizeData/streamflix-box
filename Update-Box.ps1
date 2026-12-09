@@ -78,7 +78,7 @@ function Get-RefusedReason([string]$Pkg) {
     if ($Pkg -cnotmatch $PackageRe) { return 'not a package name' }
     if ($Pkg -cmatch $CoreRe -and $Pkg -cnotmatch $CoreOk) { return 'Android needs it' }
     if ($Never -ccontains $Pkg) { return 'the box needs it' }
-    if ($Pkg -match '\.ota(\.|$)|updateservice') { return 'firmware updates stay on' }
+    if ($Pkg -match '(^|\.)f?ota|updat|upgrad') { return 'firmware updates stay on' }   # -match ignores case
     return ''
 }
 
@@ -244,6 +244,18 @@ function Disable-Package([string]$Pkg, [switch]$StockHome) {
     return 'ok'
 }
 
+# The packages that are home screens on this box (every HOME candidate), or $null when Android is too old to
+# say. A list never turns one of these off: only the Home step turns off Google's Android TV home screen.
+function Get-HomePackages {
+    $text = Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME'
+    if ($text -notmatch 'activities found') { return $null }
+    $pk = @()
+    foreach ($m in [regex]::Matches($text, '(?m)^\s*([A-Za-z_][\w.]*)/[\w.$]+\s*$')) {
+        if ($pk -cnotcontains $m.Groups[1].Value) { $pk += $m.Groups[1].Value }
+    }
+    return ,$pk
+}
+
 function Remove-FromRecord([string]$Pkg) {
     [void](Sh "grep -v -x -F $Pkg $Record > $Record.tmp; mv $Record.tmp $Record; [ -s $Record ] || rm -f $Record")
 }
@@ -320,6 +332,8 @@ if ($kind -eq 'phone') {
     $StreamFlixApk = 'https://github.com/ByteSizeData/streamflix/releases/latest/download/streamflix-mobile.apk'
 }
 Done "Connected: $maker $model, Android $release ($kindName)"
+# Where Home goes now, read before anything is installed (a new home screen can turn the answer into "android")
+$homeBefore = if ($Undo) { '' } else { Home-Now }
 # Wake the box (and with it the TV), so what follows is on screen.
 [void](Sh 'input keyevent KEYCODE_WAKEUP')
 
@@ -373,7 +387,16 @@ if ($Undo) {
         } else {
             [void](Sh "rm -f $Record")
         }
-        if ($back -ccontains $StockLauncher) { Done "The Home button opens the box's own home screen again ($(Home-Now))" }
+        if ($back -ccontains $StockLauncher) {
+            # Android normally goes back to Google's home screen by itself; if not, point Home at it
+            if ((Home-Now) -notlike "$StockLauncher/*") {
+                $comp = [regex]::Match((Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME'), '(?m)^\s*(' + [regex]::Escape($StockLauncher) + '/[\w.$]+)\s*$').Groups[1].Value
+                if ($comp) { [void](Sh "cmd package set-home-activity --user 0 $comp") }
+            }
+            $h = Home-Now
+            if ($h -like "$StockLauncher/*") { Done "The Home button opens the box's own home screen again ($h)" }
+            else { Note "The box's own home screen is back on, but Home goes to $h. Press Home and pick it, then ""Always""." }
+        }
     }
 }
 
@@ -419,7 +442,6 @@ if (-not $Undo -and -not $SkipSmartTube -and $kind -ne 'phone') {
 
 # ---------------------------------------------------------------- launcher
 $launcherReady = $false
-$homeBefore = ''
 if (-not $Undo -and -not $SkipLauncher -and $kind -ne 'phone') {
     Step 'Clean home screen'
     if (-not $LauncherApk) {
@@ -437,7 +459,6 @@ if (-not $Undo -and -not $SkipLauncher -and $kind -ne 'phone') {
     } elseif ($sdk -gt 0 -and $sdk -lt 26) {
         Note "The clean home screen needs Android 8 or newer; this box has Android $release. Skipped."
     } else {
-        $homeBefore = Home-Now
         $hadIt = Version-Of $LauncherPkg
         # The remote-button helpers that are on now. Android drops the home screen's own helper from this list
         # when the app is updated (sometimes before a list read afterwards would see it), so it is read first.
@@ -505,10 +526,15 @@ if (-not $Undo -and -not $NoDebloat -and $kind -ne 'phone') {
     if (-not (Test-Path $list)) {
         Note 'The list for this box could not be downloaded, so nothing was turned off this time.'
     } else {
-        $off = @(); $failed = @(); $refused = @(); $already = 0; $missing = 0
-        foreach ($p in (Read-List $list)) {
+        $homes = Get-HomePackages
+        if ($null -ne $homes -and $homeBefore -match '^([A-Za-z_][\w.]*)/' -and $homes -cnotcontains $Matches[1]) { $homes += $Matches[1] }
+        $off = @(); $failed = @(); $refused = @(); $keptHome = @(); $already = 0; $missing = 0
+        $names = if ($null -eq $homes -and $kind -ne 'firetv') { @() } else { Read-List $list }
+        if ($null -eq $homes -and $kind -ne 'firetv') { Note 'This box''s Android cannot say which apps are home screens, so nothing was turned off.' }
+        foreach ($p in $names) {
             $why = Get-RefusedReason $p
             if ($why) { $refused += "$p ($why)"; continue }
+            if ($homes -ccontains $p) { $keptHome += $p; continue }
             if (-not (Test-Installed $p)) { $missing++; continue }
             if (Test-Disabled $p) { $already++; continue }
             $r = Disable-Package $p
@@ -525,6 +551,7 @@ if (-not $Undo -and -not $NoDebloat -and $kind -ne 'phone') {
         if ($already -or $missing) { Say "   Already off: $already. Not on this box: $missing." 'DarkGray' }
         if ($failed) { Note "This box would not turn these off, so they stay on: $($failed -join ', ')" }
         if ($refused) { Note "Left on, as the box needs them: $($refused -join ', ')" }
+        if ($keptHome) { Note "Kept on because they are home screens: $($keptHome -join ', ')" }
     }
     Remove-Item (Join-Path $Work "debloat-$kind.txt") -Force -ErrorAction SilentlyContinue
 }
