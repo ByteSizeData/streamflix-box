@@ -95,8 +95,9 @@ To leave a part out, add `--skip-smarttube` or `--skip-debloat` the same way on 
 2. Installs the clean home screen over the old one and keeps its remote-button helper on if the box had it.
 3. Switches off the apps on the box's list: sponsored rows, promos, auto-installs, telemetry. It never
    touches core Android, the Play Store and its services, the setup wizard (which owns the Wi-Fi saved at
-   setup), Chromecast, the Assistant, YouTube, Netflix or Prime Video, and firmware updates stay on. Each app
-   it switches off is noted on the box, for the undo.
+   setup), Chromecast, the Assistant, YouTube, Netflix, Prime Video or any home screen, and firmware updates
+   stay on. If the box doesn't answer clearly which apps are home screens, nothing on the list is switched off.
+   Each app is noted on the box before it is switched off, for the undo.
 4. Checks the clean home screen starts and keeps running, then makes it the Home screen. On a SHIELD or another
    box with Google's Android TV home screen, that one only steps aside when it is switched off, so it is
    switched off then, and straight back on if Home still doesn't open the clean one (or if, on a later run, the

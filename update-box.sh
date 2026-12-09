@@ -160,7 +160,7 @@ command -v curl >/dev/null 2>&1 || stop_all 'This needs curl. In Termux: pkg ins
 # fetch URL FILE: downloads to FILE.part first, so a broken download never looks like a finished one
 fetch() {
     rm -f "$2.part"
-    curl -fL --retry 3 --connect-timeout 20 -sS -A "$UA" -o "$2.part" "$1" && mv -f "$2.part" "$2"
+    curl -fL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -sS -A "$UA" -o "$2.part" "$1" && mv -f "$2.part" "$2"
 }
 
 find_adb() {
@@ -265,8 +265,11 @@ LATEST_ASKED=0
 ensure_latest() {   # sets LATEST (asked once per run, never in a subshell so the answer is kept)
     [ $LATEST_ASKED -eq 1 ] && return
     LATEST_ASKED=1
-    LATEST="$(curl -fsS --connect-timeout 20 -A "$UA" "https://api.github.com/repos/$STREAMFLIX_REPO/releases/latest" 2>/dev/null \
+    LATEST="$(curl -fsS --connect-timeout 20 --speed-limit 1024 --speed-time 60 -A "$UA" "https://api.github.com/repos/$STREAMFLIX_REPO/releases/latest" 2>/dev/null \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)"
+    # GitHub's API allows few requests an hour per address: the release page's redirect names the tag too
+    [ -n "$LATEST" ] || LATEST="$(curl -sS -o /dev/null -w '%{redirect_url}' --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
+        -A "$UA" "https://github.com/$STREAMFLIX_REPO/releases/latest" 2>/dev/null | sed -n 's#.*/releases/tag/v\{0,1\}\([A-Za-z0-9._-]*\)$#\1#p')"
     [ -n "$LATEST" ] || dim 'Could not ask GitHub for the newest version; installing the newest file anyway.'
 }
 
@@ -411,13 +414,24 @@ never_off() {
 }
 # home_pkgs: every app that is a home screen on this box, and the one that was Home before this run. A list
 # never switches these off (the box could be left with no Home); only the Home step does, for the stock one.
-# Prints nothing at all when the box can't list its home screens (Android too old): see do_debloat.
+# Fails (returns 1) unless the box answered in full: the query ran to its end marker, said 0, and listed as many
+# home screens as it said it found ("N activities found:"). A list is never used without that: see do_debloat.
 home_pkgs() {
-    local q
-    q="$(S 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME' | tr -d '\r')"
-    case "$q" in *'activities found'*) ;; *) return 0 ;; esac
-    printf '%s\n' "$q" | tr -d ' ' | sed -n 's#^\([A-Za-z_][A-Za-z0-9_.]*\)/.*#\1#p'
+    home_list || return 1
     printf '%s\n' "${HOME_BEFORE%%/*}"
+}
+# home_list: the apps the box lists as (switched-on) home screens right now, under the same rule
+home_list() {
+    local q n c
+    q="$(S 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>&1; echo qa-rc:$?' \
+        | tr -d '\r ')"
+    [ "$(printf '%s\n' "$q" | grep -v '^$' | tail -n 1)" = qa-rc:0 ] || return 1
+    # (A working box always has a home screen, if only Settings' fallback one: "No activities found" is no answer.)
+    n="$(printf '%s\n' "$q" | sed -n 's/^\([0-9][0-9]*\)activitiesfound:.*/\1/p' | head -n 1)"
+    [ -n "$n" ] && [ "$n" -gt 0 ] || return 1
+    c="$(printf '%s\n' "$q" | grep -c '^[A-Za-z_][A-Za-z0-9_.]*/')"
+    [ "$c" -eq "$n" ] || return 1
+    printf '%s\n' "$q" | sed -n 's#^\([A-Za-z_][A-Za-z0-9_.]*\)/.*#\1#p'
 }
 
 # Packages are asked about for the box's main user: on Android 14, pm otherwise merges every user's answer.
@@ -444,41 +458,61 @@ is_disabled() {
     printf '%s\n' "$raw" | grep -qx "package:$1"
 }
 # in_chunks TEMPLATE PKG...: runs TEMPLATE on the box for each package, with PKG_ standing for the package, a
-# few packages per command (old adbd refuses a shell command over 4 KB)
+# few packages per command (old adbd refuses a shell command over 4 KB). Prints what the box answered.
 in_chunks() {
     local tpl="$1" cmd='' p; shift
     for p in "$@"; do
         cmd="$cmd ${tpl//PKG_/$p};"
-        if [ ${#cmd} -gt 2000 ]; then S "$cmd" >/dev/null; cmd=''; fi
+        if [ ${#cmd} -gt 2000 ]; then S "$cmd"; cmd=''; fi
     done
-    [ -z "$cmd" ] || S "$cmd" >/dev/null
+    [ -z "$cmd" ] || S "$cmd"
 }
 # disable_pkgs PKG...: notes each one on the record on the box and only then switches it off, in the same box
-# command, so nothing this kit switches off is ever missing from the record. Prints the packages now off.
-# The ones the check afterwards shows still on are taken off the record again. If the box doesn't answer the
-# check, it prints "?" and they all stay on the record (switching an app that is on back on does no harm).
+# command, so nothing this kit switches off is ever missing from the record. Prints each package now off, and
+# "?PKG" for one it can't be sure about. Packages the check shows still on are taken off the record again only
+# when pm said it had finished with every one of them (a dis-rc line each): if a reply was cut off, the box's
+# shell may still be working through the rest, switching apps off and adding them to the record, and the record
+# is not rewritten under it. Unsure ones stay on the record (switching an app that is on back on does no harm).
 disable_pkgs() {
-    local p raw
+    local p raw done_ all=1
     [ $# -gt 0 ] || return 0
-    in_chunks "echo PKG_ >> $RECORD && pm disable-user --user 0 PKG_ >/dev/null 2>&1" "$@"
+    done_="$(in_chunks "echo PKG_ >> $RECORD && pm disable-user --user 0 PKG_ >/dev/null 2>&1; echo dis-rc:PKG_:\$?" "$@" \
+        | tr -d '\r ')"
+    for p in "$@"; do printf '%s\n' "$done_" | grep -q "^dis-rc:$p:" || all=0; done
     raw="$(pm_list -d)"
-    pm_answered "$raw" || { echo '?'; return 0; }
+    if ! pm_answered "$raw"; then printf '?%s\n' "$@"; return 0; fi
     for p in "$@"; do
-        if printf '%s\n' "$raw" | grep -qx "package:$p"; then printf '%s\n' "$p"; else unrecord "$p"; fi
+        if printf '%s\n' "$raw" | grep -qx "package:$p"; then printf '%s\n' "$p"
+        elif [ $all -eq 1 ]; then unrecord "$p"
+        else printf '?%s\n' "$p"; fi
     done
 }
 # enable_pkgs PKG...: switches them back on (the record is left as it is; callers update it).
-enable_pkgs() { [ $# -eq 0 ] || in_chunks 'pm enable --user 0 PKG_ >/dev/null 2>&1' "$@"; }
-# unrecord PKG: takes one package off the record on the box
+enable_pkgs() { [ $# -eq 0 ] || in_chunks 'pm enable --user 0 PKG_ >/dev/null 2>&1' "$@" >/dev/null; }
+# unrecord PKG: takes one package off the record on the box. The record is only replaced by a copy that is
+# exactly one package shorter (per line of it), so a failed grep or a full disk never loses the record. Nothing
+# is taken off once a switch-off this run wasn't confirmed (RECORD_BUSY): the box may still be adding to it.
 unrecord() {
-    S "if [ -f $RECORD ]; then grep -v -x -F $1 $RECORD > $RECORD.tmp; mv $RECORD.tmp $RECORD; [ -s $RECORD ] || rm -f $RECORD; fi" >/dev/null
+    [ "${RECORD_BUSY:-0}" -eq 0 ] || return 0
+    S "[ -f $RECORD ] || exit 0; n=\$(grep -c -x -F $1 $RECORD); t=\$(wc -l < $RECORD); grep -v -x -F $1 $RECORD > $RECORD.tmp; rc=\$?; if [ \$rc -le 1 ] && [ \$(wc -l < $RECORD.tmp) -eq \$((t - n)) ]; then mv $RECORD.tmp $RECORD; else rm -f $RECORD.tmp; fi; [ -s $RECORD ] || rm -f $RECORD" >/dev/null
 }
 
-# box_type: which of the kit's lists fits this box (debloat/<type>.txt)
-box_type() {
+# box_type: which of the kit's lists fits this box (debloat/<type>.txt), read once per box by read_box_type
+box_type() { echo "$BOX_TYPE"; }
+read_box_type() {
+    local r try
     if [ $IS_FIRE -eq 1 ]; then echo firetv; return; fi
     case "$DEV_MAKER" in *[Nn][Vv][Ii][Dd][Ii][Aa]*) echo shield; return ;; esac
-    case "$(S 'pm path com.google.android.apps.tv.launcherx')" in package:*) echo googletv ;; *) echo androidtv ;; esac
+    # Google TV has Google's newer home screen. If the reply is cut off before its end marker twice, the kind is
+    # "unknown": no list is used and Home is left alone (see do_debloat and do_home).
+    for try in 1 2; do
+        [ $try -eq 1 ] || sleep 3
+        r="$(S 'pm path com.google.android.apps.tv.launcherx 2>/dev/null; echo pp-end' | tr -d ' ')"
+        case "$r" in
+            *pp-end*) case "$r" in *package:*) echo googletv ;; *) echo androidtv ;; esac; return ;;
+        esac
+    done
+    echo unknown
 }
 # stock_launcher: the box's own home screen, which steps aside for the clean one only when it is switched off.
 # Only the standard Android TV home screen, and only when it was Home before this run. Fire TV's and Google
@@ -492,12 +526,16 @@ stock_launcher() {
 }
 
 do_debloat() {
-    local type list code pkgs bad core installed disabled homes p todo='' off n=0 failed='' already=0 kept=''
+    local type list code pkgs bad core installed disabled homes p todo='' off n=0 failed='' unsure='' already=0 kept=''
     type="$(box_type)"
     step "Switching off ads and bloat on $DEV_LABEL"
+    if [ "$type" = unknown ]; then
+        note "Could not tell what kind of box this is (the connection dropped?), so nothing was switched off. Run this again."
+        return
+    fi
     list="$WORK/debloat-$type.txt"
     rm -f "$list" "$list.part"
-    code="$(curl -sS -L --retry 3 --connect-timeout 20 -A "$UA" -o "$list.part" -w '%{http_code}' \
+    code="$(curl -sS -L --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -A "$UA" -o "$list.part" -w '%{http_code}' \
         "$KIT_RAW/debloat/$type.txt" 2>/dev/null)"
     case "$code" in
         200) mv -f "$list.part" "$list" ;;
@@ -520,11 +558,10 @@ do_debloat() {
     fi
     installed="$(pkgs_of "$installed")"
     disabled="$(pkgs_of "$disabled")"
-    homes="$(home_pkgs)"
-    if [ -z "$homes" ] && [ $IS_FIRE -eq 0 ]; then
-        # Without knowing the home screens, a list could switch off the one the box needs: nothing is touched.
-        # (Fire OS protects Amazon's home screen itself.)
-        note "This box's Android can't say which apps are home screens, so nothing was switched off, to be safe."; return
+    if ! homes="$(home_pkgs)"; then
+        # Without knowing every home screen, a list could switch off the one the box needs: nothing is touched.
+        note "The box didn't say which apps are home screens (an older Android, or the connection dropped), so nothing was switched off, to be safe."
+        return
     fi
     for p in $pkgs; do
         never_off "$p" && continue
@@ -541,15 +578,15 @@ do_debloat() {
     fi
     # shellcheck disable=SC2086
     off="$(disable_pkgs $todo)"
-    if [ "$off" = '?' ]; then
-        note "The apps on the list were switched off, but the box didn't answer the check afterwards. They are all noted on the box, so the undo line can switch them back on."
-        return
-    fi
+    if printf '%s\n' "$off" | grep -q '^?'; then RECORD_BUSY=1; fi
     for p in $todo; do
-        if printf '%s\n' "$off" | grep -qx "$p"; then n=$((n + 1)); else failed="$failed $p"; fi
+        if printf '%s\n' "$off" | grep -qx "$p"; then n=$((n + 1))
+        elif printf '%s\n' "$off" | grep -qx "?$p"; then unsure="$unsure $p"
+        else failed="$failed $p"; fi
     done
     if [ $n -eq 1 ]; then ok "Switched off 1 app (ads, promos, telemetry). Nothing was deleted: --undo switches it back on."
     elif [ $n -gt 1 ]; then ok "Switched off $n apps (ads, promos, telemetry). Nothing was deleted: --undo switches them back on."; fi
+    [ -z "$unsure" ] || note "The box didn't confirm these:$unsure. They are noted on the box, so the undo line can switch them back on; running this again finishes them."
     [ -z "$failed" ] || note "These stayed on (Android would not switch them off):$failed"
 }
 
@@ -567,15 +604,31 @@ home_back_as_before() {
     esac
 }
 
-# home_to_stock: Home set to the standard Android TV home screen, by its component as Android lists it
-home_to_stock() {
-    local comp
-    comp="$(S 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME' \
-        | tr -d '\r ' | grep '^com\.google\.android\.tvlauncher/' | head -n 1)"
-    case "$comp" in
-        *[!A-Za-z0-9._/\$]*|'') ;;
-        *) S "cmd package set-home-activity --user 0 '$comp'" >/dev/null ;;
+# stock_home_confirm: (the clean home screen didn't start) Home set to Google's Android TV home screen, and
+# checked: if the box doesn't confirm it, debugging is left on so another run can fix the Home button
+stock_home_confirm() {
+    home_to_stock
+    case "$(home_now)" in
+        com.google.android.tvlauncher/*)
+            note "The clean home screen did not start, so the Home button opens the box's own home screen again." ;;
+        *)  HOME_UNSURE=1
+            note "The clean home screen did not start, and the box didn't confirm the Home button opens its own home screen. Debugging was left on: run this again to fix the Home button." ;;
     esac
+}
+# home_to_stock: Home set to the standard Android TV home screen, by its component as Android lists it (asked
+# twice), or by its usual name if the box doesn't answer
+home_to_stock() {
+    local comp try
+    for try in 1 2; do
+        [ $try -eq 1 ] || sleep 3
+        comp="$(S 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME' \
+            | tr -d '\r ' | grep '^com\.google\.android\.tvlauncher/' | head -n 1)"
+        [ -z "$comp" ] || break
+    done
+    case "$comp" in
+        *[!A-Za-z0-9._/\$]*|'') comp='com.google.android.tvlauncher/.MainActivity' ;;
+    esac
+    S "cmd package set-home-activity --user 0 '$comp'" >/dev/null
 }
 
 do_home() {
@@ -584,19 +637,58 @@ do_home() {
     S 'input keyevent KEYCODE_WAKEUP' >/dev/null
     if ! launcher_runs; then
         # If an earlier run handed Home to the clean home screen, the box's own one is off: with the clean one
-        # not starting, the box would have no working Home. So the box's own home screen comes back on.
-        if S "cat $RECORD 2>/dev/null" | tr -d '\r ' | grep -qx com.google.android.tvlauncher \
-            && is_disabled com.google.android.tvlauncher; then
+        # not starting, the box would have no working Home. What the box has now decides (asked twice):
+        # - another switched-on home screen (Projectivy, a maker's launcher): Home works with it, so nothing is
+        #   switched on; a Google home screen its owner switched off stays off.
+        # - none: Google's Android TV home screen comes back on.
+        # - the box can't say: it comes back on if the record shows this kit switched it off (a full line of it,
+        #   even in a reply cut off after it); otherwise debugging is left on so this can be run again.
+        # It comes off the record only once it really is back on.
+        local rescue=0 rec others try answered=0
+        for try in 1 2; do
+            [ $try -eq 1 ] || sleep 3
+            if others="$(home_list)"; then answered=1; break; fi
+        done
+        if [ $answered -eq 1 ]; then
+            others="$(printf '%s\n' "$others" | grep -v -x -e "$LAUNCHER_PKG" -e com.android.settings -e com.android.tv.settings \
+                -e com.google.android.tungsten.setupwraith -e com.google.android.setupwizard -e com.android.provision | sort -u)"
+            if [ "$others" = com.google.android.tvlauncher ]; then
+                # Google's own home screen is on and the only other one: Home goes back to it
+                stock_home_confirm; S 'input keyevent KEYCODE_HOME' >/dev/null; return
+            elif [ -n "$others" ]; then
+                note "The clean home screen did not start. The Home button opens $(printf '%s' "$others" | head -n 1) (if the box asks, pick it, then \"Always\")."
+                S 'input keyevent KEYCODE_HOME' >/dev/null; return
+            fi
+            rescue=1
+        else
+            for try in 1 2; do
+                [ $try -eq 1 ] || sleep 3
+                rec="$(S "cat $RECORD 2>/dev/null; echo rec-end" | tr -d '\r ' | grep -v '^$')"
+                # every line but the last is complete, whether the last is rec-end or a cut-off one
+                if printf '%s\n' "$rec" | sed '$d' | grep -qx com.google.android.tvlauncher; then rescue=1; break; fi
+                [ "$(printf '%s\n' "$rec" | tail -n 1)" = rec-end ] && break
+            done
+            if [ $rescue -eq 0 ]; then
+                HOME_UNSURE=1
+                note "The clean home screen did not start, and the box didn't answer which home screens it has (the connection dropped?). Debugging was left on: run this again to fix the Home button."
+                return
+            fi
+        fi
+        # Here rescue is 1: no other home screen, or the record shows this kit switched Google's off
+        if is_disabled com.google.android.tvlauncher; then
             enable_pkgs com.google.android.tvlauncher
             if is_disabled com.google.android.tvlauncher; then
-                note "The clean home screen did not start, and the box's own home screen would not switch back on. Run the undo line, or ask for help, before switching debugging off."
+                HOME_UNSURE=1
+                note "The clean home screen did not start, and the box's own home screen would not switch back on. Debugging was left on: run the undo line, or ask for help."
             else
                 unrecord com.google.android.tvlauncher
-                home_to_stock
-                note "The clean home screen did not start, so the box's own home screen was switched back on for the Home button."
+                stock_home_confirm
             fi
+        elif pm_list '' | grep -qx package:com.google.android.tvlauncher; then
+            stock_home_confirm
         else
-            note 'The clean home screen did not start, so the Home button was left as it was.'
+            HOME_UNSURE=1
+            note "The clean home screen did not start, and this box has no other home screen. Debugging was left on: run this again, or ask for help."
         fi
         S 'input keyevent KEYCODE_HOME' >/dev/null; return
     fi
@@ -605,10 +697,14 @@ do_home() {
         note "Fire TV keeps Amazon's home screen for the Home button. The clean home screen is in Your Apps & Channels."
         S 'input keyevent KEYCODE_HOME' >/dev/null; return
     fi
-    if [ "$(box_type)" = googletv ]; then
-        note "Google TV keeps Google's home screen for the Home button (switching it off isn't safe there). The clean home screen is in Apps."
-        S 'input keyevent KEYCODE_HOME' >/dev/null; return
-    fi
+    case "$(box_type)" in
+        googletv)
+            note "Google TV keeps Google's home screen for the Home button (switching it off isn't safe there). The clean home screen is in Apps."
+            S 'input keyevent KEYCODE_HOME' >/dev/null; return ;;
+        unknown)
+            note "Could not tell what kind of box this is (the connection dropped?), so the Home button was left as it was. Run this again."
+            S 'input keyevent KEYCODE_HOME' >/dev/null; return ;;
+    esac
     if [ $NO_HOME -eq 1 ]; then note 'Home button left as it was (--no-home).'; return; fi
     # A box whose Home was another maker's home screen (PatchWall, a Droidlogic or vendor launcher) keeps it:
     # those often also run the TV inputs and the remote's own buttons.
@@ -628,6 +724,7 @@ do_home() {
     stock="$(stock_launcher)"
     if [ -n "$stock" ] && [ $SKIP_DEBLOAT -eq 0 ] && ! is_disabled "$stock"; then
         off="$(disable_pkgs "$stock")"
+        case "$off" in '?'*) RECORD_BUSY=1 ;; esac
         if [ -z "$off" ]; then
             # The box answered and it is still on: Android would not switch it off. Nothing changed.
             home_back_as_before
@@ -650,12 +747,13 @@ do_home() {
                 esac ;;
         esac
         # Anything else: the box's own home screen goes straight back on, off the record once it really is back
-        # on, and Home as before.
+        # on, and Home as before. If the box never confirmed pm had finished switching it off ("?"), it stays on
+        # the record: a slow pm could still land after this, and the undo line must be able to bring it back.
         enable_pkgs "$stock"
         if is_disabled "$stock"; then
             note "The box's own home screen didn't hand over, and Android would not switch it back on. Run the undo line to try again (it is noted on the box)."
         else
-            unrecord "$stock"
+            case "$off" in '?'*) ;; *) unrecord "$stock" ;; esac
             home_back_as_before
             note "The box's own home screen didn't hand over, so it was switched back on and Home was left as it was. The clean one is in Apps."
         fi
@@ -735,15 +833,15 @@ smarttube_release() {
     local json urls tag dir st="https://github.com/$SMARTTUBE_REPO/releases/download/"
     [ $SMARTTUBE_ASKED -eq 1 ] && return
     SMARTTUBE_ASKED=1
-    json="$(curl -fsS --retry 3 --connect-timeout 20 -A "$UA" \
+    json="$(curl -fsS --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -A "$UA" \
         "https://api.github.com/repos/$SMARTTUBE_REPO/releases?per_page=30" 2>/dev/null)"
     urls="$(printf '%s\n' "$json" | grep -o '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*"' \
         | sed 's/.*"\(https:[^"]*\)"$/\1/')"
     if ! printf '%s\n' "$urls" | grep -q '/SmartTube_stable_'; then
-        tag="$(curl -sS -o /dev/null -w '%{redirect_url}' --retry 3 --connect-timeout 20 -A "$UA" \
+        tag="$(curl -sS -o /dev/null -w '%{redirect_url}' --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -A "$UA" \
             "https://github.com/$SMARTTUBE_REPO/releases/latest" 2>/dev/null \
             | sed -n 's#^https://github.com/[^/]*/[^/]*/releases/tag/\([A-Za-z0-9._-]*\)$#\1#p')"
-        [ -z "$tag" ] || urls="$(curl -fsS --retry 3 --connect-timeout 20 -A "$UA" \
+        [ -z "$tag" ] || urls="$(curl -fsS --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -A "$UA" \
             "https://github.com/$SMARTTUBE_REPO/releases/expanded_assets/$tag" 2>/dev/null \
             | grep -o "href=\"/$SMARTTUBE_REPO/releases/download/[^\"]*\"" | sed 's#^href="#https://github.com#; s#"$##')"
     fi
@@ -827,6 +925,12 @@ finish_device() {
         note 'Debugging was left on (--keep-debugging). Switch it off on the device when you are done.'
         OPENED=0; AUTHED=0; return
     fi
+    # The Home button may need fixing, and only another run over this connection can do it (see do_home)
+    if [ "${HOME_UNSURE:-0}" = 1 ]; then
+        A disconnect "$T" >/dev/null
+        note 'Debugging was left on so this can be run again to fix the Home button. Once it is fixed, the next run switches debugging off.'
+        OPENED=0; AUTHED=0; return
+    fi
     # Still reachable? A device that dropped off the Wi-Fi or went to sleep can't be switched off from here.
     if [ "$(A -s "$T" get-state)" != device ]; then
         A disconnect "$T" >/dev/null
@@ -875,12 +979,43 @@ update_device() {   # $1 = address or adb serial, $2 = 1 when adb could already 
         return
     fi
     AUTHED=1
-    local maker model kind features
-    maker="$(S 'getprop ro.product.manufacturer')"
-    model="$(S 'getprop ro.product.model')"
-    RELEASE="$(S 'getprop ro.build.version.release')"
-    SDK="$(S 'getprop ro.build.version.sdk' | tr -cd '0-9')"; [ -n "$SDK" ] || SDK=0
-    features="$(S 'pm list features')"
+    local maker model kind features props try pk
+    RECORD_BUSY=0
+    HOME_UNSURE=0
+    # What the device is, in one command with an end marker (asked twice at most): a reply cut off by a dropped
+    # connection must never turn a SHIELD into "some Android TV box", or a TV box into a phone.
+    for try in 1 2; do
+        [ $try -eq 1 ] || sleep 3
+        props="$(S 'getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; echo gp-end' \
+            | tr -d '\r' | grep -v '^WARNING: *linker')"
+        [ "$(printf '%s\n' "$props" | sed -n '5p')" = gp-end ] && break
+        props=''
+    done
+    for try in 1 2; do
+        [ $try -eq 1 ] || sleep 3
+        # A real answer ran to its end marker and lists features (every Android device has some)
+        features="$(S 'pm list features 2>/dev/null; echo pm-rc:$?' | tr -d '\r')"
+        case "$(printf '%s\n' "$features" | grep -v '^$' | tail -n 1)" in
+            pm-rc:*) printf '%s\n' "$features" | grep -q '^feature:' && break ;;
+        esac
+        features=''
+    done
+    maker="$(printf '%s\n' "$props" | sed -n '1p')"
+    model="$(printf '%s\n' "$props" | sed -n '2p')"
+    RELEASE="$(printf '%s\n' "$props" | sed -n '3p')"
+    SDK="$(printf '%s\n' "$props" | sed -n '4p' | tr -cd '0-9')"; [ -n "$SDK" ] || SDK=0
+    # The box answered in full (gp-end) but some boxes leave a name blank: that is not a dropped reply
+    if [ -n "$props" ]; then
+        [ -n "$maker" ] || maker='Unknown maker'
+        [ -n "$model" ] || model='box'
+    fi
+    if [ -z "$props" ] || [ -z "$features" ]; then
+        DEV_LABEL="$T"
+        note "Could not read what this device is (the connection dropped?), so nothing was changed. Run this again."
+        step "Finishing $T"
+        finish_device
+        return
+    fi
     # Fire TV, not a Fire tablet: Amazon's TV models are called AFT..., and every Fire TV declares
     # amazon.hardware.fire_tv, including Fire TV Edition TVs made by Toshiba, Insignia and others
     IS_FIRE=0
@@ -894,8 +1029,16 @@ update_device() {   # $1 = address or adb serial, $2 = 1 when adb could already 
     # Some cheap TV boxes don't say they are TVs. One that already has the clean home screen is a box; one that
     # only has StreamFlix for TV is asked about (a phone may have had the TV app put on it by mistake).
     if [ "$kind" = phone ]; then
-        if [ -n "$(version_of "$LAUNCHER_PKG")" ]; then kind=tv
-        elif [ -n "$(version_of "$TV_PKG")" ]; then
+        # From the box's full app list (with its end marker), so a dropped reply can't make a box a phone
+        pk="$(pm_list '')"
+        if ! installed_answered "$pk"; then
+            note "Could not read what this device is (the connection dropped?), so nothing was changed. Run this again."
+            step "Finishing $T"
+            finish_device
+            return
+        fi
+        if printf '%s\n' "$pk" | grep -qx "package:$LAUNCHER_PKG"; then kind=tv
+        elif printf '%s\n' "$pk" | grep -qx "package:$TV_PKG"; then
             case "$(ask "$maker $model has StreamFlix for TV but doesn't say it is a TV. Is it a TV box (it gets the clean home screen)? [y/N]")" in
                 [yY]*) kind=tv ;;
             esac
@@ -903,6 +1046,8 @@ update_device() {   # $1 = address or adb serial, $2 = 1 when adb could already 
     fi
     DEV_LABEL="$maker $model"
     DEV_MAKER="$maker"
+    BOX_TYPE=''
+    [ "$kind" != tv ] || BOX_TYPE="$(read_box_type)"
     LAUNCHER_HERE=0
     HOME_BEFORE=''
     if [ "$kind" = tv ]; then ok "Connected: $maker $model (TV), Android $RELEASE"
