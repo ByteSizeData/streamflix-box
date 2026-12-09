@@ -1,0 +1,42 @@
+# StreamFlix box kit: other Android TV boxes (Xiaomi Mi Box, TiVo Stream, onn Android TV, Amlogic boxes and
+# the like). A family-safe, conservative cut of CleanYourTV's tested lists: telemetry, ad tracking and
+# partner auto-installs only. Packages a box doesn't have are skipped.
+#
+# Every package here is DISABLED, never uninstalled. The kit writes what it turned off into a file on the
+# box itself (/data/local/tmp/streamflix-box-disabled.txt), and its undo turns exactly those back on.
+#
+# Kept on, on purpose: firmware updates, Play Store and Play Services, Chromecast built-in, Google Assistant
+# and the mic, YouTube, Netflix, Prime Video, Live Channels, the screensaver, the TV inputs, and the remote.
+# The stock launcher is not in this list. When it is Google's Android TV home screen
+# (com.google.android.tvlauncher), the kit turns it off only after the clean home screen is installed and
+# running, and turns it back on at once if Home does not follow. Any other home screen (PatchWall, a vendor
+# launcher) is left on.
+
+# Google telemetry and feedback
+com.google.android.feedback            # Google feedback reports
+com.android.tv.feedbackconsent         # feedback consent prompt
+com.google.android.tv.bugreportsender  # bug report uploader
+
+# Vendor tracking
+tv.alphonso.alphonso_eula              # Alphonso ad tracking (reads what is on screen and app usage)
+com.miui.tv.analytics                  # Xiaomi analytics
+
+# Ad services and on-device ad personalisation (Privacy Sandbox, Android 12 and newer)
+com.google.android.adservices.api
+com.google.android.ext.adservices.api
+com.android.adservices.api
+com.google.android.ondevicepersonalization.services
+com.android.ondevicepersonalization.services
+com.google.android.federatedcompute
+com.android.federatedcompute.services
+
+# Play auto-installs of partner apps (one per maker; only the box's own is there)
+android.autoinstalls.config.google.gtvpai
+android.autoinstalls.config.xioami.mibox3
+android.autoinstalls.config.xiaomi.amelie
+android.autoinstalls.config.xioami.dangal
+android.autoinstalls.config.sei
+android.autoinstalls.config.sdmc
+android.autoinstalls.config.soc.amlogic
+android.autoinstalls.config.realtek.device
+android.autoinstalls.config.fomovie
