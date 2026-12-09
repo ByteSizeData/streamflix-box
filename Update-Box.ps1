@@ -315,6 +315,39 @@ function Restore-StockHome {
     }
 }
 
+# When the clean home screen does not start, the Home button may lead nowhere. Google's home screen is turned back
+# on only when this kit turned it off (its record says so), or when the box has no other home screen that works.
+# An owner's own choice (Google's turned off for Projectivy or a vendor launcher) is never undone. No clear
+# answer means nothing changes.
+function Invoke-HomeRescue {
+    $h = Home-Now
+    $homeBroken = (-not $h) -or ($h -like "$LauncherPkg/*") -or (Test-Chooser $h) -or ($h -like '*/*FallbackHome')
+    if (-not $homeBroken) { Note "Home was left as it was ($h)."; return }
+    $nowOff = Get-PackageSet '-d'
+    if (-not $pkgs.Contains($StockLauncher) -or ($null -ne $nowOff -and -not $nowOff.Contains($StockLauncher))) {
+        Note "The Home button may not work until the clean home screen starts ($h). Run the line again, or restart the box."
+        return
+    }
+    $rec = Read-Record
+    if ($null -ne $rec -and $rec -ccontains $StockLauncher) {
+        Restore-StockHome
+        Note "So that the Home button still works, the box's own home screen was turned back on ($(Home-Now))."
+        return
+    }
+    $homes = Get-HomePackages
+    if ($null -eq $homes) {
+        Note 'The clean home screen did not start and the box gave no clear answer about its home screens, so nothing was changed. Run the line again, or restart the box.'
+        return
+    }
+    $others = @($homes | Where-Object { $_ -cnotin @($LauncherPkg, 'com.android.settings', 'com.android.tv.settings') })
+    if ($others) {
+        Note "The clean home screen did not start. If the Home button asks which home screen to use, pick $($others -join ' or '), then ""Always""."
+    } else {
+        Restore-StockHome
+        Note "So that the Home button still works, the box's own home screen was turned back on ($(Home-Now)); the box had no other."
+    }
+}
+
 # The newest release's tag, from where github.com/<repo>/releases/latest redirects: no API call, so GitHub's
 # limit of 60 API calls an hour per address does not apply
 function Get-LatestTag([string]$Repo) {
@@ -612,19 +645,7 @@ if (-not $Undo -and -not $SkipLauncher -and $kind -ne 'phone') {
                 Note "The clean home screen is installed but did not start. ($start)"
                 # If an earlier run of this kit turned Google's home screen off, the box would be left with a Home
                 # that does not work: turn it back on (turning on an app that is on is harmless).
-                # If Home points at the clean one (an earlier run made it Home) and Google's home screen is off, the
-                # Home button would not work: turn Google's back on, whoever turned it off (turning on is harmless).
-                $h = Home-Now
-                $nowOff = Get-PackageSet '-d'
-                $homeBroken = (-not $h) -or ($h -like "$LauncherPkg/*") -or (Test-Chooser $h) -or ($h -like '*/*FallbackHome')
-                if ($homeBroken -and $pkgs.Contains($StockLauncher) -and ($null -eq $nowOff -or $nowOff.Contains($StockLauncher))) {
-                    Restore-StockHome
-                    Note "So that the Home button still works, the box's own home screen was turned back on ($(Home-Now))."
-                } elseif ($homeBroken) {
-                    Note "The Home button may not work until the clean home screen starts ($h). Run the line again, or restart the box."
-                } else {
-                    Note "Home was left as it was ($h)."
-                }
+                Invoke-HomeRescue
             } else {
                 if ($result -eq 'ok') {
                     [void](Sh "pm grant $LauncherPkg android.permission.ACCESS_FINE_LOCATION 2>/dev/null; cmd package compile -m speed -f $LauncherPkg")
