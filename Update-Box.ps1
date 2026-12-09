@@ -111,6 +111,22 @@ function Test-Port([string]$HostName, [int]$Port) {
     } catch { return $false }
 }
 
+# 'open', 'closed' (the box refused the connection: nothing listens there), or 'unknown' (no answer at all,
+# no route: the box may be asleep or gone, so nothing can be said about the port)
+function Get-PortState([string]$HostName, [int]$Port) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $c.BeginConnect($HostName, $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(3000)) { return 'unknown' }
+        try { $c.EndConnect($ar); return 'open' } catch {
+            $se = $_.Exception
+            while ($se -and -not ($se -is [System.Net.Sockets.SocketException])) { $se = $se.InnerException }
+            if ($se -and $se.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionRefused) { return 'closed' }
+            return 'unknown'
+        }
+    } catch { return 'unknown' } finally { $c.Close() }
+}
+
 function Connect-Box([string]$Address) {
     $t = if ($Address -match ':\d+$') { $Address } else { "${Address}:5555" }
     $r = Adb @('connect', $t) 30
@@ -159,7 +175,7 @@ if (-not $Box) { Stop-Update 'No address typed.' }
 $script:Target = Connect-Box $Box
 if (-not $script:Target) {
     Say "   The box did not answer at $Box." 'Yellow'
-    Say '   Check: the box is on, on the same Wi-Fi as this PC, and its debugging switch is on (see READ-ME.txt).'
+    Say '   Check: the box is on, on the same Wi-Fi as this PC, and its debugging switch is on (github.com/ByteSizeData/streamflix-box says where).'
     Say '   Boxes with "Wireless debugging" (Chromecast with Google TV, Google TV Streamer) need a pairing code:'
     Say '   on the box open Developer options > Wireless debugging > Pair device with pairing code.'
     $pairAt = (Read-Host '   The address shown under the pairing code (like 192.168.1.50:37123), or Enter to stop').Trim()
@@ -320,16 +336,26 @@ $port = [int](($script:Target -split ':')[-1])
 if ($KeepDebugging) {
     [void](Adb @('disconnect', $script:Target) 15)
     Note 'Debugging was left on (-KeepDebugging). Switch it off on the box when you are done.'
+} elseif (((Adb @('-s', $script:Target, 'get-state') 15).Text.Trim()) -ne 'device') {
+    # A box that dropped off the Wi-Fi or went to standby during the run can't be switched off from here
+    [void](Adb @('disconnect', $script:Target) 15)
+    Note 'Lost the connection to the box before debugging could be switched off. On the box, switch off Network / ADB / Wireless debugging in Developer options.'
 } else {
-    # The same switches as Developer options: USB/ADB debugging and Wireless debugging off. This ends the
-    # connection, so the box is not reachable from the Wi-Fi until someone turns debugging on again.
-    [void](Adb @('-s', $script:Target, 'shell', 'settings put global adb_wifi_enabled 0; settings put global adb_enabled 0') 20)
+    # The same switches as Developer options: ADB debugging, then Wireless debugging, off (in this order: a
+    # Wireless-debugging connection ends as soon as that one is off). This ends the connection, so the box is
+    # not reachable from the Wi-Fi until someone turns debugging on again.
+    [void](Adb @('-s', $script:Target, 'shell', 'settings put global adb_enabled 0; settings put global adb_wifi_enabled 0') 20)
     [void](Adb @('disconnect', $script:Target) 15)
     Start-Sleep -Seconds 4
-    if (Test-Port $hostOnly $port) {
+    # Checked from outside: only a refused connection counts as closed. A timeout or "no route" means it
+    # could not be checked (the box may simply have gone to standby).
+    $state = Get-PortState $hostOnly $port
+    if ($state -eq 'closed') {
+        Done 'Debugging switched off on the box (turn it on again next time you update)'
+    } elseif ($state -eq 'open') {
         Note "The box still answers on port $port. On the box, switch off Network debugging / ADB debugging in Developer options."
     } else {
-        Done 'Debugging switched off on the box (turn it on again next time you update)'
+        Note "Could not check that debugging is off (the box did not answer at all). On the box, check Developer options."
     }
 }
 
