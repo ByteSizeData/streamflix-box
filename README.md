@@ -1,13 +1,17 @@
 # StreamFlix box update
 
-Updates two apps on an Android TV box from a Windows PC on the same Wi-Fi:
+Sets up an Android TV box from a Windows PC, a Mac or an Android phone on the same Wi-Fi:
 
 - **StreamFlix**, to its newest release;
-- **the clean home screen**, an Apple TV-style launcher with a dock of StreamFlix, Stremio and SmartTube.
+- **SmartTube**, to its newest stable release (from [its own GitHub](https://github.com/yuliskov/SmartTube));
+- **the clean home screen**, an Apple TV-style launcher with a dock of StreamFlix, Stremio and SmartTube;
+- **no more ads and bloat**: the box's sponsored rows, promos, auto-installs and telemetry are switched off,
+  from this kit's list for that kind of box ([debloat/](debloat)).
 
-It removes nothing, turns nothing off and leaves every other app, show and setting as it is. It works on an
-NVIDIA SHIELD, a Fire TV, a Google TV or Chromecast with Google TV, and other Android TV boxes (Android 8 or
-newer for the home screen, Android 7 for StreamFlix). It takes about five minutes.
+Nothing is deleted. Switched-off apps are only disabled, the box keeps a note of exactly which ones, and the
+undo line below switches them all back on. Shows, sign-ins and settings stay. It works on an NVIDIA SHIELD,
+a Fire TV, a Google TV or Chromecast with Google TV, and other Android TV boxes (Android 8 or newer for the
+home screen, Android 7 for StreamFlix). It takes about five minutes.
 
 ## 1. On the box: switch on debugging
 
@@ -59,14 +63,26 @@ pkg install -y curl android-tools; f="$(mktemp)" && curl -fsSL https://raw.githu
 ```
 
 On a Mac or a phone you can type several addresses at once, separated by spaces, and it updates each in turn:
-TV boxes get StreamFlix for TV and the clean home screen, phones and tablets get StreamFlix for phones (their
-debugging switch is under Settings > About phone > Build number, 7 taps, then Developer options).
+TV boxes get everything above, phones and tablets get only StreamFlix for phones (their debugging switch is
+under Settings > About phone > Build number, 7 taps, then Developer options). Nothing is switched off on a
+phone.
+
+## Undo
+
+To switch back on everything this kit switched off on a box (its own home screen included), run the same
+line with `--undo` at the very end on a Mac or phone (`... && bash "$f" --undo`), or ` -Undo` at the very end
+of the Windows line. Apps it installed stay; uninstall them from the box's Settings if you want.
+
+To leave a part out, add `--skip-smarttube` or `--skip-debloat` the same way on a Mac or phone, or
+`-SkipSmartTube` or `-NoDebloat` on Windows.
 
 ## What it downloads
 
 - `Update-Box.ps1` and `launcher.apk` from this repository's [latest release](https://github.com/ByteSizeData/streamflix-box/releases/latest),
   or `update-box.sh` from this repository on a Mac or phone;
 - `streamflix-tv.apk` (or `streamflix-mobile.apk` for a phone) from StreamFlix's [latest release](https://github.com/ByteSizeData/streamflix/releases/latest), only when the device has an older StreamFlix or none;
+- SmartTube's stable `universal` APK from [SmartTube's latest release](https://github.com/yuliskov/SmartTube/releases/latest), only when the box has an older one or none;
+- the switch-off list for the kind of box, from [debloat/](debloat) in this repository;
 - Android's platform-tools (`adb`) from Google (dl.google.com), once, when the computer has none (on a phone,
   Termux's `android-tools`). They are kept in `%LOCALAPPDATA%\StreamFlixBoxUpdate` on Windows,
   `~/Library/Caches/StreamFlixBoxUpdate` on a Mac and `~/.cache/streamflix-box-update` elsewhere, with a log of
@@ -74,17 +90,25 @@ debugging switch is under Settings > About phone > Build number, 7 taps, then De
 
 ## What it does on the box
 
-1. Installs StreamFlix over the old one when there is a newer release. Shows, sign-ins and settings stay.
-2. Installs the clean home screen over the old one, checks that it starts, keeps its remote-button helper
-   on if the box had it, and asks Android to make it the Home screen. If the box keeps its own home screen,
-   the clean one stays in the Apps row. **A Fire TV always keeps Amazon's home screen** (Fire OS doesn't hand
-   the Home button to another app): there the clean home screen is an app.
-3. If StreamFlix or the home screen on the box came from somewhere else (signed by another key), it says so
-   and leaves it alone: replacing it would mean uninstalling it, which loses its data.
-4. Switches debugging off again on the box and checks it is closed, so nothing else on the Wi-Fi can reach
+1. Installs StreamFlix and SmartTube over the old ones when there is a newer release. Shows, sign-ins and
+   settings stay. A SmartTube beta already on the box is left as it is.
+2. Installs the clean home screen over the old one and keeps its remote-button helper on if the box had it.
+3. Switches off the apps on the box's list: sponsored rows, promos, auto-installs, telemetry. It never
+   touches core Android, the Play Store and its services, the setup wizard (which owns the Wi-Fi saved at
+   setup), Chromecast, the Assistant, YouTube, Netflix or Prime Video, and firmware updates stay on. Each app
+   it switches off is noted on the box, for the undo.
+4. Checks the clean home screen starts and keeps running, then makes it the Home screen. On a SHIELD or another
+   box with Google's Android TV home screen, that one only steps aside when it is switched off, so it is
+   switched off then, and straight back on if Home still doesn't open the clean one (or if, on a later run, the
+   clean one doesn't start). **A Fire TV, a Google TV and a box with its maker's own home screen keep theirs**
+   for the Home button (switching those off isn't safe): there the clean home screen is an app.
+5. If an app on the box came from somewhere else (signed by another key), it says so and leaves it alone:
+   replacing it would mean uninstalling it, which loses its data.
+6. Switches debugging off again on the box and checks it is closed, so nothing else on the Wi-Fi can reach
    it. Switch it on again next time.
 
-After that, StreamFlix keeps itself up to date: run the line again only when the home screen changes.
+After that, StreamFlix keeps itself up to date: run the line again when the home screen changes, or after a
+firmware update (which can switch some apps back on).
 
 ## Licences
 
