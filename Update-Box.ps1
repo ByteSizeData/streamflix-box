@@ -45,13 +45,11 @@ New-Item -ItemType Directory -Force $Work | Out-Null
 
 $StreamFlixPkg = 'app.streamflix.tv'
 $StreamFlixApk = 'https://github.com/ByteSizeData/streamflix/releases/latest/download/streamflix-tv.apk'
-$StreamFlixApi = 'https://api.github.com/repos/ByteSizeData/streamflix/releases/latest'
 $LauncherPkg = 'com.gathin.tvhome'
 $LauncherHome = 'com.gathin.tvhome/.MainActivity'
 $LauncherUrl = 'https://github.com/ByteSizeData/streamflix-box/releases/latest/download/launcher.apk'
 $PlatformTools = 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip'
 $SmartTubePkg = 'org.smarttube.stable'
-$SmartTubeApi = 'https://api.github.com/repos/yuliskov/SmartTube/releases/latest'
 $KitRelease = 'https://github.com/ByteSizeData/streamflix-box/releases/latest/download'
 $StockLauncher = 'com.google.android.tvlauncher'
 # What the kit turned off, kept on the box itself so the undo works from any computer or phone
@@ -227,46 +225,140 @@ function Install-Apk([string]$Path, [string]$What) {
     return 'failed'
 }
 
-function Test-Installed([string]$Pkg) { return (Sh "pm path $Pkg") -match '(?m)^package:' }
-
-function Test-Disabled([string]$Pkg) {
-    return (Sh "pm list packages -d $Pkg") -match ('(?m)^package:' + [regex]::Escape($Pkg) + '\s*$')
+# A reply only counts when the box finished it. An adb shell cut off by the Wi-Fi comes back empty and without
+# an error, which would read as "nothing installed" or "nothing turned off"; so each query ends with a marker,
+# and a reply without it is $null ("no clear answer"). Lines other than package:... are ignored (cheap ROMs print
+# linker warnings first). Always --user 0: on Android 14 pm merges every user's answer otherwise.
+function Get-PackageSet([string]$Flags = '') {
+    $text = Sh "pm list packages $Flags --user 0 2>&1; echo pm-rc:`$?"
+    if ($text -notmatch 'pm-rc:0\s*$') { return $null }
+    $set = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($m in [regex]::Matches($text, '(?m)^package:([A-Za-z_][\w.]*)\s*$')) { [void]$set.Add($m.Groups[1].Value) }
+    if (-not $Flags -and $set.Count -eq 0) { return $null }   # every box has packages: an empty list is no answer
+    return ,$set
 }
 
-# Turns one package off (one shell call per package, as CleanYourTV does), checks that Android shows it as
-# off, and only then writes it into the record on the box. Returns 'ok' or what Android answered.
+# Android's "which home screen?" chooser: resolve-activity answers android/com.android.internal.app.ResolverActivity
+# (or just "android" on some builds). It is never a Home to go back to.
+function Test-Chooser([string]$H) { return ($H -eq 'android' -or $H -like 'android/*') }
+
+# Turns one package off, one package per shell call as CleanYourTV does. It goes on the record on the box first,
+# in the same command, so nothing is ever off without being on the record; it comes off the record again only
+# when Android clearly shows it still on. Returns 'ok', 'unknown' (no clear answer: it stays on the record, and
+# turning on an app that is on is harmless) or what Android answered.
 # -StockHome is the Home step's own way past the guard, for Google's Android TV home screen and nothing else.
 function Disable-Package([string]$Pkg, [switch]$StockHome) {
     if (-not ($StockHome -and $Pkg -ceq $StockLauncher) -and (Get-RefusedReason $Pkg)) { return 'refused' }
-    $out = Sh "pm disable-user --user 0 $Pkg"
-    if (-not (Test-Disabled $Pkg)) { return $(if ($out) { $out } else { 'no answer' }) }
-    [void](Sh "echo $Pkg >> $Record")
-    return 'ok'
+    $out = Sh "echo $Pkg >> $Record && pm disable-user --user 0 $Pkg 2>&1; echo dis-rc:`$?"
+    $off = Get-PackageSet '-d'
+    if ($null -eq $off) { return 'unknown' }
+    if ($off.Contains($Pkg)) { return 'ok' }
+    # Off the record again only if the command clearly finished: a reply cut off while pm still runs must not
+    # leave the package off and unrecorded
+    if ($out -notmatch 'dis-rc:\d+\s*$') { return 'unknown' }
+    Remove-FromRecord $Pkg
+    return ($out -replace '\s*dis-rc:\d+\s*$', '')
 }
 
 # The packages that are home screens on this box (every HOME candidate), or $null when Android is too old to
 # say. A list never turns one of these off: only the Home step turns off Google's Android TV home screen.
+# The answer must be complete: it ends with a marker, and it holds as many home screens as it says it found.
 function Get-HomePackages {
-    $text = Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME'
-    if ($text -notmatch 'activities found') { return $null }
+    $text = Sh "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>&1; echo qa-rc:`$?"
+    if ($text -notmatch 'qa-rc:0\s*$' -or $text -notmatch '(?m)^\s*(\d+) activities found') { return $null }
+    $expected = [int]$Matches[1]
+    $found = [regex]::Matches($text, '(?m)^\s*([A-Za-z_][\w.]*)/[\w.$]+\s*$')
+    if ($expected -lt 1 -or $found.Count -ne $expected) { return $null }
     $pk = @()
-    foreach ($m in [regex]::Matches($text, '(?m)^\s*([A-Za-z_][\w.]*)/[\w.$]+\s*$')) {
-        if ($pk -cnotcontains $m.Groups[1].Value) { $pk += $m.Groups[1].Value }
-    }
+    foreach ($m in $found) { if ($pk -cnotcontains $m.Groups[1].Value) { $pk += $m.Groups[1].Value } }
     return ,$pk
 }
 
-function Remove-FromRecord([string]$Pkg) {
-    [void](Sh "grep -v -x -F $Pkg $Record > $Record.tmp; mv $Record.tmp $Record; [ -s $Record ] || rm -f $Record")
+function Get-HomeComponent([string]$Pkg) {
+    $text = Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME'
+    return [regex]::Match($text, '(?m)^\s*(' + [regex]::Escape($Pkg) + '/[\w.$]+)\s*$').Groups[1].Value
 }
 
+# Takes one package off the record. The new record replaces the old one only when grep worked and it is exactly the
+# old one less that package's lines; anything else (a full disk, an odd grep) keeps the record as it was.
+function Remove-FromRecord([string]$Pkg) {
+    $r = $Record
+    [void](Sh ("[ -f $r ] || exit 0; n=`$(grep -c -x -F $Pkg $r); t=`$(wc -l < $r); grep -v -x -F $Pkg $r > $r.tmp; rc=`$?; " +
+        "if [ `$rc -le 1 ] && [ `$(wc -l < $r.tmp) -eq `$((t - n)) ]; then mv $r.tmp $r; else rm -f $r.tmp; fi; [ -s $r ] || rm -f $r"))
+}
+
+# The packages on the record (each once), or $null when the box gave no clear answer
 function Read-Record {
+    $text = Sh "cat $Record 2>/dev/null; echo rec-end"
+    if ($text -notmatch 'rec-end\s*$') { return $null }
     $names = @()
-    foreach ($line in ((Sh "cat $Record 2>/dev/null") -split "`n")) {
+    foreach ($line in ($text -split "`n")) {
         $n = $line.Trim()
         if ($n -cmatch $PackageRe -and $names -cnotcontains $n) { $names += $n }
     }
     return ,$names
+}
+
+# Turns Google's home screen back on (it comes off the record only if it really came back) and points Home at it
+function Restore-StockHome {
+    [void](Sh "pm enable --user 0 $StockLauncher")
+    $off = Get-PackageSet '-d'
+    if ($null -ne $off -and -not $off.Contains($StockLauncher)) { Remove-FromRecord $StockLauncher }
+    if ((Home-Now) -notlike "$StockLauncher/*") {
+        $comp = Get-HomeComponent $StockLauncher
+        if ($comp) { [void](Sh "cmd package set-home-activity --user 0 $comp") }
+    }
+}
+
+# The newest release's tag, from where github.com/<repo>/releases/latest redirects: no API call, so GitHub's
+# limit of 60 API calls an hour per address does not apply
+function Get-LatestTag([string]$Repo) {
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'StreamFlix-box-update'
+        $res = $req.GetResponse()
+        $loc = $res.Headers['Location']
+        $res.Close()
+        if ($loc -match '/releases/tag/([^/?#]+)$') { return [uri]::UnescapeDataString($Matches[1]) }
+    } catch {}
+    return ''
+}
+
+# The newest stable SmartTube for this box: @{ Name; Version; Url }, or $null. The universal APK, or else the
+# one for the box's processor. GitHub's "latest" release has at times had no files, or only per-processor
+# APKs, so the API's release list is read first (newest release with stable files), and the release page
+# itself, which has no hourly limit, is the fallback.
+function Find-SmartTube {
+    $abi = Sh 'getprop ro.product.cpu.abi'
+    $want = @('universal')
+    if ($abi -match '^[\w-]+$') { $want += $abi }
+    if ($abi -eq 'arm64-v8a') { $want += 'armeabi-v7a' }
+    $names = @(); $tag = ''
+    try {
+        $rels = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/yuliskov/SmartTube/releases?per_page=30' -Headers @{ 'User-Agent' = 'StreamFlix-box-update' }
+        foreach ($r in $rels) {
+            $n = @($r.assets | ForEach-Object { $_.name } | Where-Object { $_ -match '^SmartTube_stable_[0-9][0-9.]*_[\w-]+\.apk$' })
+            if ($n) { $names = $n; $tag = $r.tag_name; break }
+        }
+    } catch {}
+    if (-not $names) {
+        try {
+            $tag = Get-LatestTag 'yuliskov/SmartTube'
+            if ($tag) {
+                $html = (Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/yuliskov/SmartTube/releases/expanded_assets/$tag" -UserAgent 'StreamFlix-box-update').Content
+                $names = @([regex]::Matches($html, 'SmartTube_stable_[0-9][0-9.]*_[\w-]+\.apk') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            }
+        } catch {}
+    }
+    foreach ($w in $want) {
+        $pick = $names | Where-Object { $_ -match ('^SmartTube_stable_[0-9][0-9.]*_' + [regex]::Escape($w) + '\.apk$') } | Select-Object -First 1
+        if ($pick) {
+            return @{ Name = $pick; Version = [regex]::Match($pick, '_stable_([0-9.]+)_').Groups[1].Value
+                      Url = "https://github.com/yuliskov/SmartTube/releases/download/$tag/$pick" }
+        }
+    }
+    return $null
 }
 
 # ---------------------------------------------------------------- start
@@ -314,17 +406,32 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 if (-not $ready) { Stop-Update 'The box did not allow this PC within two minutes. Run this again and press Allow on the TV.' }
 
-$maker = Sh 'getprop ro.product.manufacturer'
-$model = Sh 'getprop ro.product.model'
-$release = Sh 'getprop ro.build.version.release'
-$sdk = 0; [void][int]::TryParse((Sh 'getprop ro.build.version.sdk'), [ref]$sdk)
-# What kind of device this is decides the debloat list and whether Home may be handed over
-$features = Sh 'pm list features'
+# Maker, model and Android version in one answer that must end with its marker (a dropped reply would make a
+# SHIELD look like any other box and pick the wrong list)
+$props = ''
+for ($i = 0; $i -lt 2 -and $props -notmatch '(?m)^gp-end\s*$'; $i++) {
+    if ($i) { Start-Sleep -Seconds 2 }
+    $props = Sh 'echo "mk=$(getprop ro.product.manufacturer)"; echo "md=$(getprop ro.product.model)"; echo "rl=$(getprop ro.build.version.release)"; echo "sd=$(getprop ro.build.version.sdk)"; echo gp-end'
+}
+function Get-Prop([string]$Key) { if ($props -match "(?m)^$Key=(.*?)\s*$") { return $Matches[1] } return '' }
+$maker = Get-Prop 'mk'; $model = Get-Prop 'md'; $release = Get-Prop 'rl'
+$sdk = 0; [void][int]::TryParse((Get-Prop 'sd'), [ref]$sdk)
+if ($props -notmatch '(?m)^gp-end\s*$' -or -not $maker -or -not $model -or $sdk -lt 1) { Stop-Update 'The box stopped answering. Check it is on and on the Wi-Fi, then run this again.' }
+# What kind of device this is decides the debloat list and whether Home may be handed over. Both answers must
+# be complete (a dropped reply would make a TV box look like a phone), so each is asked twice at most.
+$features = ''; $pkgs = $null
+for ($i = 0; $i -lt 2; $i++) {
+    if ($features -notmatch 'pm-rc:0\s*$') { $features = Sh "pm list features; echo pm-rc:`$?" }
+    if ($null -eq $pkgs) { $pkgs = Get-PackageSet }
+    if ($features -match 'pm-rc:0\s*$' -and $null -ne $pkgs) { break }
+    Start-Sleep -Seconds 2
+}
+if ($features -notmatch 'pm-rc:0\s*$' -or $null -eq $pkgs) { Stop-Update 'The box stopped answering. Check it is on and on the Wi-Fi, then run this again.' }
 $isFire = ($model -match '^AFT') -or ($features -match 'feature:amazon\.hardware\.fire_tv')
 if ($isFire) { $kind = 'firetv' }
 elseif ($features -notmatch 'feature:android\.software\.leanback') { $kind = 'phone' }
 elseif ($maker -match 'NVIDIA') { $kind = 'shield' }
-elseif (Test-Installed 'com.google.android.apps.tv.launcherx') { $kind = 'googletv' }
+elseif ($pkgs.Contains('com.google.android.apps.tv.launcherx')) { $kind = 'googletv' }
 else { $kind = 'androidtv' }
 $kindName = @{ firetv = 'Fire TV'; phone = 'phone or tablet'; shield = 'SHIELD'; googletv = 'Google TV'; androidtv = 'Android TV' }[$kind]
 if ($kind -eq 'phone') {
@@ -341,11 +448,8 @@ $homeBefore = if ($Undo) { '' } else { Home-Now }
 if (-not $Undo -and -not $SkipStreamFlix) {
     Step 'StreamFlix'
     $have = Version-Of $StreamFlixPkg
-    $latest = ''
-    try {
-        $rel = Invoke-RestMethod -UseBasicParsing -Uri $StreamFlixApi -Headers @{ 'User-Agent' = 'StreamFlix-box-update' }
-        $latest = ($rel.tag_name -replace '^v', '')
-    } catch { Say '   Could not ask GitHub for the newest version; installing the newest file anyway.' 'DarkGray' }
+    $latest = (Get-LatestTag 'ByteSizeData/streamflix') -replace '^v', ''
+    if (-not $latest) { Say '   Could not ask GitHub for the newest version; installing the newest file anyway.' 'DarkGray' }
     if ($sdk -gt 0 -and $sdk -lt 24) {
         Note "StreamFlix needs Android 7 or newer; this box has Android $release. Skipped."
     } elseif ($have -and $latest -and $have -eq $latest) {
@@ -370,32 +474,37 @@ if (-not $Undo -and -not $SkipStreamFlix) {
 if ($Undo) {
     Step 'Turning back on what this kit turned off'
     $names = Read-Record
-    if (-not $names) {
+    if ($null -eq $names) {
+        Note 'The box gave no clear answer, so nothing was changed. Run -Undo again.'
+    } elseif (-not $names) {
         Done 'This kit has not turned anything off on this box, so there is nothing to turn back on'
     } else {
-        $back = @(); $failed = @(); $gone = 0
-        foreach ($p in $names) {
-            if (-not (Test-Installed $p)) { $gone++; continue }
-            [void](Sh "pm enable --user 0 $p")
-            if (Test-Disabled $p) { $failed += $p } else { $back += $p }
-        }
-        if ($back) { Done "Turned back on: $($back -join ', ')" }
-        if ($gone) { Say "   $gone of them are no longer on the box." 'DarkGray' }
-        if ($failed) {
-            [void](Sh ("printf '%s\n' " + ($failed -join ' ') + " > $Record"))
-            Note "Android did not turn these back on: $($failed -join ', '). Run -Undo again, or turn them on in Settings > Apps."
+        $todo = @($names | Where-Object { $pkgs.Contains($_) })
+        foreach ($p in $todo) { [void](Sh "pm enable --user 0 $p") }
+        $off = Get-PackageSet '-d'
+        if ($null -eq $off) {
+            Note 'The box gave no clear answer after turning things back on, so its record was kept. Run -Undo again to finish.'
         } else {
-            [void](Sh "rm -f $Record")
-        }
-        if ($back -ccontains $StockLauncher) {
-            # Android normally goes back to Google's home screen by itself; if not, point Home at it
-            if ((Home-Now) -notlike "$StockLauncher/*") {
-                $comp = [regex]::Match((Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME'), '(?m)^\s*(' + [regex]::Escape($StockLauncher) + '/[\w.$]+)\s*$').Groups[1].Value
-                if ($comp) { [void](Sh "cmd package set-home-activity --user 0 $comp") }
+            $back = @($todo | Where-Object { -not $off.Contains($_) })
+            $failed = @($todo | Where-Object { $off.Contains($_) })
+            if ($back) { Done "Turned back on: $($back -join ', ')" }
+            if ($names.Count -gt $todo.Count) { Say "   $($names.Count - $todo.Count) of them are no longer on the box." 'DarkGray' }
+            if ($failed) {
+                [void](Sh ("printf '%s\n' " + ($failed -join ' ') + " > $Record"))
+                Note "Android did not turn these back on: $($failed -join ', '). Run -Undo again, or turn them on in Settings > Apps."
+            } else {
+                [void](Sh "rm -f $Record")
             }
-            $h = Home-Now
-            if ($h -like "$StockLauncher/*") { Done "The Home button opens the box's own home screen again ($h)" }
-            else { Note "The box's own home screen is back on, but Home goes to $h. Press Home and pick it, then ""Always""." }
+            if ($back -ccontains $StockLauncher) {
+                # Android normally goes back to Google's home screen by itself; if not, point Home at it
+                if ((Home-Now) -notlike "$StockLauncher/*") {
+                    $comp = Get-HomeComponent $StockLauncher
+                    if ($comp) { [void](Sh "cmd package set-home-activity --user 0 $comp") }
+                }
+                $h = Home-Now
+                if ($h -like "$StockLauncher/*") { Done "The Home button opens the box's own home screen again ($h)" }
+                else { Note "The box's own home screen is back on, but Home goes to $h. Press Home and pick it, then ""Always""." }
+            }
         }
     }
 }
@@ -405,36 +514,31 @@ if (-not $Undo -and -not $SkipSmartTube -and $kind -ne 'phone') {
     Step 'SmartTube'
     $have = Version-Of $SmartTubePkg
     $beta = Version-Of 'org.smarttube.beta'
+    $older = @('com.teamsmart.videomanager.tv', 'com.liskovsoft.smarttubetv.beta', 'app.smarttube.fdroid') | Where-Object { $pkgs.Contains($_) }
+    if ($older) { Note "An older SmartTube ($($older -join ', ')) is also on this box. It was left alone." }
     if ($beta -and -not $have) {
         Done "SmartTube (beta $beta) is already on this box, so a second copy was not added"
     } else {
-        $asset = $null
-        try {
-            $rel = Invoke-RestMethod -UseBasicParsing -Uri $SmartTubeApi -Headers @{ 'User-Agent' = 'StreamFlix-box-update' }
-            $asset = $rel.assets | Where-Object { $_.name -match '^SmartTube_stable_[0-9][0-9.]*_universal\.apk$' } | Select-Object -First 1
-        } catch { Say "   $($_.Exception.Message)" 'DarkGray' }
-        if (-not $asset) {
+        $st = Find-SmartTube
+        if (-not $st) {
             Note 'Could not find the newest SmartTube on GitHub, so it was skipped this time.'
+        } elseif ($have -and ($have -replace '[^0-9.]', '') -eq $st.Version) {
+            Done "SmartTube is already the newest ($have)"
         } else {
-            $latest = [regex]::Match($asset.name, '_stable_([0-9.]+)_').Groups[1].Value
-            if ($have -and ($have -replace '[^0-9.]', '') -eq $latest) {
-                Done "SmartTube is already the newest ($have)"
+            Say "   Downloading SmartTube $($st.Version)..."
+            $apk = Join-Path $Work 'smarttube.apk'
+            try { Invoke-WebRequest -UseBasicParsing -Uri $st.Url -OutFile $apk } catch { Remove-Item $apk -Force -ErrorAction SilentlyContinue }
+            if (-not (Test-Path $apk)) {
+                Note 'SmartTube could not be downloaded, so it was skipped this time.'
             } else {
-                Say "   Downloading SmartTube $latest..."
-                $apk = Join-Path $Work 'smarttube.apk'
-                try { Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $apk } catch { Remove-Item $apk -Force -ErrorAction SilentlyContinue }
-                if (-not (Test-Path $apk)) {
-                    Note 'SmartTube could not be downloaded, so it was skipped this time.'
-                } else {
-                    switch (Install-Apk $apk 'SmartTube') {
-                        'ok'        { $now = Version-Of $SmartTubePkg; if ($have) { Done "SmartTube updated $have -> $now" } else { Done "SmartTube installed ($now)" } }
-                        'other-key' { Note 'A SmartTube from a different build is on this box, so it could not be updated. It was left alone: replacing it means uninstalling it, which loses its settings.' }
-                        'too-old'   { Note "This box's Android is too old for SmartTube. Skipped." }
-                        'newer'     { Done "SmartTube on the box ($have) is already newer than the release" }
-                        default     { Note 'SmartTube could not be installed (see the line above). Nothing was removed.' }
-                    }
-                    Remove-Item $apk -Force -ErrorAction SilentlyContinue
+                switch (Install-Apk $apk 'SmartTube') {
+                    'ok'        { $now = Version-Of $SmartTubePkg; if ($have) { Done "SmartTube updated $have -> $now" } else { Done "SmartTube installed ($now)" } }
+                    'other-key' { Note 'A SmartTube from a different build is on this box, so it could not be updated. It was left alone: replacing it means uninstalling it, which loses its settings.' }
+                    'too-old'   { Note "This box's Android is too old for SmartTube. Skipped." }
+                    'newer'     { Done "SmartTube on the box ($have) is already newer than the release" }
+                    default     { Note 'SmartTube could not be installed (see the line above). Nothing was removed.' }
                 }
+                Remove-Item $apk -Force -ErrorAction SilentlyContinue
             }
         }
     }
@@ -496,7 +600,22 @@ if (-not $Undo -and -not $SkipLauncher -and $kind -ne 'phone') {
             }
             if ($result -eq 'newer') { Done 'The home screen on the box is already newer than this kit' }
             if (-not $running) {
-                Note "The clean home screen is installed but did not start, so Home was left as it was. ($start)"
+                Note "The clean home screen is installed but did not start. ($start)"
+                # If an earlier run of this kit turned Google's home screen off, the box would be left with a Home
+                # that does not work: turn it back on (turning on an app that is on is harmless).
+                # If Home points at the clean one (an earlier run made it Home) and Google's home screen is off, the
+                # Home button would not work: turn Google's back on, whoever turned it off (turning on is harmless).
+                $h = Home-Now
+                $nowOff = Get-PackageSet '-d'
+                $homeBroken = (-not $h) -or ($h -like "$LauncherPkg/*") -or (Test-Chooser $h) -or ($h -like '*/*FallbackHome')
+                if ($homeBroken -and $pkgs.Contains($StockLauncher) -and ($null -eq $nowOff -or $nowOff.Contains($StockLauncher))) {
+                    Restore-StockHome
+                    Note "So that the Home button still works, the box's own home screen was turned back on ($(Home-Now))."
+                } elseif ($homeBroken) {
+                    Note "The Home button may not work until the clean home screen starts ($h). Run the line again, or restart the box."
+                } else {
+                    Note "Home was left as it was ($h)."
+                }
             } else {
                 if ($result -eq 'ok') {
                     [void](Sh "pm grant $LauncherPkg android.permission.ACCESS_FINE_LOCATION 2>/dev/null; cmd package compile -m speed -f $LauncherPkg")
@@ -528,26 +647,28 @@ if (-not $Undo -and -not $NoDebloat -and $kind -ne 'phone') {
     } else {
         $homes = Get-HomePackages
         if ($null -ne $homes -and $homeBefore -match '^([A-Za-z_][\w.]*)/' -and $homes -cnotcontains $Matches[1]) { $homes += $Matches[1] }
-        $off = @(); $failed = @(); $refused = @(); $keptHome = @(); $already = 0; $missing = 0
-        $names = if ($null -eq $homes -and $kind -ne 'firetv') { @() } else { Read-List $list }
-        if ($null -eq $homes -and $kind -ne 'firetv') { Note 'This box''s Android cannot say which apps are home screens, so nothing was turned off.' }
+        $installed = Get-PackageSet
+        $offBefore = Get-PackageSet '-d'
+        $off = @(); $failed = @(); $unsure = @(); $refused = @(); $keptHome = @(); $already = 0; $missing = 0
+        $names = @()
+        if ($null -eq $homes -and $sdk -gt 0 -and $sdk -lt 24) { Note 'This box''s Android cannot say which apps are home screens, so nothing was turned off.' }
+        elseif ($null -eq $homes) { Note 'The box gave no clear answer about its home screens, so nothing was turned off this time.' }
+        elseif ($null -eq $installed -or $null -eq $offBefore) { Note 'The box gave no clear answer, so nothing was turned off this time.' }
+        else { $names = Read-List $list }
         foreach ($p in $names) {
             $why = Get-RefusedReason $p
             if ($why) { $refused += "$p ($why)"; continue }
             if ($homes -ccontains $p) { $keptHome += $p; continue }
-            if (-not (Test-Installed $p)) { $missing++; continue }
-            if (Test-Disabled $p) { $already++; continue }
+            if (-not $installed.Contains($p)) { $missing++; continue }
+            if ($offBefore.Contains($p)) { $already++; continue }
             $r = Disable-Package $p
-            if ($r -eq 'ok') { $off += $p } else { $failed += $p; Say "   ${p}: $r" 'DarkGray' }
+            if ($r -eq 'ok') { $off += $p }
+            elseif ($r -eq 'unknown') { $unsure += $p }
+            else { $failed += $p; Say "   ${p}: $r" 'DarkGray' }
         }
-        if ($off) {
-            $recorded = Read-Record
-            $unrecorded = @($off | Where-Object { $recorded -cnotcontains $_ })
-            if ($unrecorded) { Note "Turned off but not written down on the box (the undo will not know them): $($unrecorded -join ', ')" }
-            Done "Turned off $($off.Count): $($off -join ', ')"
-        } else {
-            Done 'Nothing new to turn off'
-        }
+        if ($off) { Done "Turned off $($off.Count): $($off -join ', ')" }
+        elseif ($names) { Done 'Nothing new to turn off' }
+        if ($unsure) { Note "No clear answer from the box about: $($unsure -join ', '). They are on its record, so -Undo covers them; run the line again to check." }
         if ($already -or $missing) { Say "   Already off: $already. Not on this box: $missing." 'DarkGray' }
         if ($failed) { Note "This box would not turn these off, so they stay on: $($failed -join ', ')" }
         if ($refused) { Note "Left on, as the box needs them: $($refused -join ', ')" }
@@ -567,7 +688,7 @@ if ($launcherReady) {
         Note 'Google TV keeps its own home screen for the Home button. The clean home screen is in Apps.'
     } elseif ($NoHome) {
         Note 'Home button left as it was (-NoHome).'
-    } elseif ($homeBefore -and $homeBefore -notlike "$LauncherPkg/*" -and $homeBefore -notlike "$StockLauncher/*" -and $homeBefore -ne 'android' -and $homeBefore -notlike '*/*FallbackHome') {
+    } elseif ($homeBefore -and $homeBefore -notlike "$LauncherPkg/*" -and $homeBefore -notlike "$StockLauncher/*" -and -not (Test-Chooser $homeBefore) -and $homeBefore -notlike '*/*FallbackHome') {
         Note "The Home button opens this box's own home screen ($homeBefore), and it was left that way. The clean home screen is in Apps."
     } else {
         # Google's Android TV home screen outranks any other, so Home moves only once it is off. It is turned off
@@ -575,16 +696,22 @@ if ($launcherReady) {
         # home screens changes), and if Home then is not the clean one, the stock one goes back on at once.
         $turnedOff = $false
         $go = $true
-        if ($homeBefore -like "$StockLauncher/*" -and (Test-Installed $StockLauncher) -and -not (Test-Disabled $StockLauncher)) {
-            $r = Disable-Package $StockLauncher -StockHome
-            if ($r -eq 'ok') { $turnedOff = $true }
-            else { $go = $false; Note "The box would not turn its own home screen off ($r), so Home was left as it was." }
+        if ($homeBefore -like "$StockLauncher/*") {
+            $nowOff = Get-PackageSet '-d'
+            if ($null -eq $nowOff) {
+                $go = $false; Note 'The box gave no clear answer, so Home was left as it was.'
+            } elseif (-not $nowOff.Contains($StockLauncher)) {
+                $r = Disable-Package $StockLauncher -StockHome
+                # 'unknown' goes on too: the check below decides, and putting it back on is harmless if it never went off
+                if ($r -eq 'ok' -or $r -eq 'unknown') { $turnedOff = $true }
+                else { $go = $false; Note "The box would not turn its own home screen off ($r), so Home was left as it was." }
+            }
         }
         if ($go) {
             $setOut = Sh "cmd package set-home-activity --user 0 $LauncherHome"
             $homeNow = Home-Now
             $chooser = $false
-            if ($homeNow -eq 'android' -and $setOut -match 'Success') {
+            if ((Test-Chooser $homeNow) -and $setOut -match 'Success') {
                 $claimants = Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME'
                 $chooser = $claimants -match ('(?m)^\s*' + [regex]::Escape($LauncherPkg) + '/')
             }
@@ -596,10 +723,8 @@ if ($launcherReady) {
                 [void](Sh 'input keyevent KEYCODE_HOME')
             } else {
                 if ($turnedOff) {
-                    [void](Sh "pm enable --user 0 $StockLauncher")
-                    if (-not (Test-Disabled $StockLauncher)) { Remove-FromRecord $StockLauncher }
-                }
-                if ($homeBefore -match '^[\w.]+/[\w.$]+$' -and $homeBefore -notlike "$LauncherPkg/*") {
+                    Restore-StockHome
+                } elseif ($homeBefore -match '^[\w.]+/[\w.$]+$' -and $homeBefore -notlike "$LauncherPkg/*" -and -not (Test-Chooser $homeBefore)) {
                     [void](Sh "cmd package set-home-activity --user 0 $homeBefore")
                 }
                 if (-not $homeNow) {
