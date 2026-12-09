@@ -34,23 +34,43 @@ newer for the home screen, Android 7 for StreamFlix). It takes about five minute
 
 Selecting "Build" 7 times is needed once per box; Developer options stays in the menu after that.
 
-## 2. On the PC: run the line
+## 2. Run the line, from whatever you have with you
 
-Open **PowerShell** (Start menu, type PowerShell) and paste:
+The computer or phone must be on the same Wi-Fi as the box. Type the box's address when asked (it looks like
+192.168.1.50), then on the TV press **Allow** and tick "Always allow from this computer". No GitHub account.
+
+**Windows PC**: open **PowerShell** (Start menu, type PowerShell) and paste:
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $f = "$env:TEMP\Update-Box.ps1"; Invoke-WebRequest -UseBasicParsing https://github.com/ByteSizeData/streamflix-box/releases/latest/download/Update-Box.ps1 -OutFile $f; powershell -NoProfile -ExecutionPolicy Bypass -File $f
 ```
 
-Type the box's address when asked (it looks like 192.168.1.50), then on the TV press **Allow** and tick
-"Always allow from this computer". No GitHub account and nothing else to install.
+**Mac** (or a Linux PC): open **Terminal** (Spotlight, type Terminal) and paste:
+
+```bash
+f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/ByteSizeData/streamflix-box/main/update-box.sh -o "$f" && bash "$f"
+```
+
+**Android phone or tablet**: install **Termux** (from [F-Droid](https://f-droid.org/packages/com.termux/) or
+Google Play), open it and paste:
+
+```bash
+pkg install -y curl android-tools; f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/ByteSizeData/streamflix-box/main/update-box.sh -o "$f" && bash "$f"
+```
+
+On a Mac or a phone you can type several addresses at once, separated by spaces, and it updates each in turn:
+TV boxes get StreamFlix for TV and the clean home screen, phones and tablets get StreamFlix for phones (their
+debugging switch is under Settings > About phone > Build number, 7 taps, then Developer options).
 
 ## What it downloads
 
-- `Update-Box.ps1` and `launcher.apk` from this repository's [latest release](https://github.com/ByteSizeData/streamflix-box/releases/latest);
-- `streamflix-tv.apk` from StreamFlix's [latest release](https://github.com/ByteSizeData/streamflix/releases/latest), only when the box has an older StreamFlix or none;
-- Android's platform-tools (`adb`) from Google (dl.google.com), once, when the PC has none. They are kept in
-  `%LOCALAPPDATA%\StreamFlixBoxUpdate`, with a log of the last run (`last-run.txt`).
+- `Update-Box.ps1` and `launcher.apk` from this repository's [latest release](https://github.com/ByteSizeData/streamflix-box/releases/latest),
+  or `update-box.sh` from this repository on a Mac or phone;
+- `streamflix-tv.apk` (or `streamflix-mobile.apk` for a phone) from StreamFlix's [latest release](https://github.com/ByteSizeData/streamflix/releases/latest), only when the device has an older StreamFlix or none;
+- Android's platform-tools (`adb`) from Google (dl.google.com), once, when the computer has none (on a phone,
+  Termux's `android-tools`). They are kept in `%LOCALAPPDATA%\StreamFlixBoxUpdate` on Windows,
+  `~/Library/Caches/StreamFlixBoxUpdate` on a Mac and `~/.cache/streamflix-box-update` elsewhere, with a log of
+  the last run (`last-run.txt`).
 
 ## What it does on the box
 
