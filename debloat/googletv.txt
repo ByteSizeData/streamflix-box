@@ -1,0 +1,29 @@
+# StreamFlix box kit: Google TV (Chromecast with Google TV, Google TV Streamer, onn and other Google TV boxes).
+# A family-safe, conservative cut of CleanYourTV's tested lists (examples/google-chromecast-gtv-4k,
+# examples/google-tv-streamer-4k-kirkwood, examples/onn-4k-streaming-box-2023): telemetry and ad services.
+#
+# Every package here is DISABLED, never uninstalled. The kit writes what it turned off into a file on the
+# box itself (/data/local/tmp/streamflix-box-disabled.txt), and its undo turns exactly those back on.
+#
+# Kept on, on purpose: Google TV's own home screen (on Google TV, turning it off hands Home to the setup
+# wizard, which can crash-loop the box; the clean home screen is added to Apps instead), the setup wizard,
+# firmware updates, Play Store and Play Services, Chromecast built-in, Google Assistant and the mic, YouTube,
+# Netflix, Prime Video, the Google TV app, the screensaver, the screen reader, and the remote.
+
+# Google telemetry and feedback
+com.google.android.feedback            # Google feedback reports
+com.android.tv.feedbackconsent         # feedback consent prompt
+com.google.android.tv.remotecontrol.logging  # remote usage logging
+com.google.android.apps.tv.netoscope   # network diagnostics reporting
+
+# Ad services and on-device ad personalisation (Privacy Sandbox)
+com.google.android.adservices.api
+com.google.android.ext.adservices.api
+com.android.adservices.api
+com.google.android.ondevicepersonalization.services
+com.android.ondevicepersonalization.services
+com.google.android.federatedcompute
+com.android.federatedcompute.services
+
+# Play auto-installs of partner apps
+android.autoinstalls.config.google.gtvpai
