@@ -1,0 +1,32 @@
+# StreamFlix box kit: NVIDIA SHIELD TV (2015, 2017, 2019 tube and Pro; SHIELD Experience 9.x, Android 11).
+# A family-safe, conservative cut of CleanYourTV's tested lists examples/nvidia-shield-tv-pro-2019 and
+# examples/nvidia-shield-tv-2019: telemetry, ads, promos and auto-installs only.
+#
+# Every package here is DISABLED, never uninstalled. The kit writes what it turned off into a file on the
+# box itself (/data/local/tmp/streamflix-box-disabled.txt), and its undo turns exactly those back on, from
+# any computer or phone. Packages that are missing, or that the owner had already turned off, are skipped
+# and never touched by the undo.
+#
+# Kept on, on purpose: firmware updates (com.nvidia.ota), Play Store and Play Services, Chromecast built-in,
+# Google Assistant and the mic, YouTube, Netflix, Prime Video, Live Channels, the screensaver, the SHIELD TV
+# phone remote (com.nvidia.shield.remote.server) and com.google.android.tvrecommendations: with that one off,
+# every key from the SHIELD TV phone remote fails (CleanYourTV docs/TROUBLESHOOTING.md). Also left alone:
+# remote, controller and Bluetooth pairing, AI upscaling and audio services, setup.
+# The stock launcher (com.google.android.tvlauncher) is not in this list: the kit turns it off only after
+# the clean home screen is installed and running, and turns it back on at once if Home does not follow.
+
+# NVIDIA and Google telemetry and feedback
+com.nvidia.stats                       # anonymous usage statistics
+com.nvidia.feedback                    # crash reports and the "send feedback" form
+com.nvidia.diagtools                   # log collector; the undo brings it back if NVIDIA support asks for logs
+com.nvidia.shield.registration         # product registration
+com.google.android.feedback            # Google feedback reports
+
+# Ads, promos and auto-installs
+android.autoinstalls.config.nvidia     # Play auto-installs of partner apps
+com.nvidia.shield.welcome              # first-run promo
+com.nvidia.factorybundling             # accessory bundle offers
+
+# NVIDIA gaming leftovers (GameStream closed in 2023; GeForce NOW is a separate app and stays)
+com.nvidia.nvgamecast                  # GameStream receiver
+com.nvidia.tegrazone3                  # "NVIDIA Games" row and store
